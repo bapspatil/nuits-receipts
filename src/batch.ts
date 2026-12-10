@@ -35,6 +35,7 @@ import {
   type ListState,
 } from './worklist';
 import { invoiceRows, invoiceShow } from './invoices';
+import { applyBulkMark } from './marks';
 import { month } from './ui';
 
 // skipped: rows the op left alone, when that is not simply the ids it did not change.
@@ -164,7 +165,7 @@ const OPS: Record<ReceiptOp, Op> = {
       if (!todo.length) return { n: 0, event: 'kindMovedMany', params: { to } };
       const results = await env.DB.batch(todo.flatMap((r) => kindWrites(env, r.id, to as Kind, r.revision)));
       // Only the rows whose move applied are read again.
-      const moved = todo.filter((_, i) => results[i * 2 + 1]?.meta.changes === 1);
+      const moved = todo.filter((_, i) => results[i * 3 + 1]?.meta.changes === 1);
       for (const r of moved) await processReceipt(env, r.id);
       return { n: moved.length, event: 'kindMovedMany', params: { to } };
     },
@@ -180,6 +181,25 @@ const OPS: Record<ReceiptOp, Op> = {
         ).bind(on, note, JSON.stringify(ids)),
       ]);
       return { n: result?.meta.changes ?? 0, event: 'paidMany', params: { on, ...undone(at, 'paid') } };
+    },
+  },
+  // Marks on the listed receipts, with their own snapshot and Undo (src/marks.ts).
+  star: {
+    run: async (env, ids) => {
+      const { n, at } = await applyBulkMark(env, ids, 'star');
+      return { n, event: 'starredMany', params: { at } };
+    },
+  },
+  unstar: {
+    run: async (env, ids) => {
+      const { n, at } = await applyBulkMark(env, ids, 'unstar');
+      return { n, event: 'unstarredMany', params: { at } };
+    },
+  },
+  tag: {
+    run: async (env, ids, form) => {
+      const { n, at, tag } = await applyBulkMark(env, ids, 'tag', text(form, 'tag'));
+      return { n, event: 'taggedMany', params: { at, tag } };
     },
   },
 };
@@ -224,6 +244,9 @@ const required = (to: 0 | 1, op: 'exempt' | 'require', event: EventKey): Op => (
       env.DB.prepare(
         `${SET_REQUIRED_SQL} AND id IN (SELECT value FROM json_each(?)) AND amount_minor<0 AND receipt_required=? AND receipt_id IS NULL`,
       ).bind(to, JSON.stringify(ids), 1 - to),
+      env.DB.prepare(
+        `DELETE FROM match_links WHERE transaction_id IN (SELECT value FROM json_each(?1)) AND EXISTS(SELECT 1 FROM bank_transactions t WHERE t.id=match_links.transaction_id AND t.amount_minor<0 AND t.receipt_required=?2 AND t.receipt_id IS NULL) AND NOT EXISTS(SELECT 1 FROM internal_transfers p WHERE p.debit_id=match_links.transaction_id OR p.credit_id=match_links.transaction_id)`,
+      ).bind(JSON.stringify(ids), 1 - to),
     ]);
     const n = result?.meta.changes ?? 0;
     if (n) await reconcile(env);

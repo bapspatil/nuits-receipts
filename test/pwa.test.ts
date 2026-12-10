@@ -106,7 +106,8 @@ test('pages link the manifest, touch icon and worker script, under the base path
   const html = await (await request('/')).text();
   expect(html).toContain('<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">');
   expect(html).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png">');
-  expect(html).toContain('<meta name="theme-color" content="#F3EDE2">');
+  expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F3EDE2">');
+  expect(html).toContain('<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#171410">');
   expect(html).toContain('<meta name="apple-mobile-web-app-title" content="Nuits Receipts">');
   expect(html).toContain('<meta name="apple-mobile-web-app-capable" content="yes">');
   expect(html).toContain('<meta name="mobile-web-app-capable" content="yes">');

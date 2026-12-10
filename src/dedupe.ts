@@ -62,6 +62,7 @@ export async function markDuplicate(env: Env, merge: Merge): Promise<boolean> {
     env.DB.prepare(
       `UPDATE receipts SET duplicate_of=?1,revision=revision+1 WHERE id=?2 AND id<>?1 AND duplicate_of IS NULL AND discarded_at IS NULL AND reviewed_at IS NULL AND manual_fields_json='{}' AND ${SETTLED}
       AND NOT EXISTS(SELECT 1 FROM bank_transactions WHERE receipt_id=?2)
+      AND NOT EXISTS(SELECT 1 FROM match_links WHERE receipt_id=?2)
       AND EXISTS(SELECT 1 FROM receipts p WHERE p.id=?1 AND p.duplicate_of IS NULL AND p.discarded_at IS NULL)`,
     ).bind(merge.primary, merge.duplicate),
     env.DB.prepare(

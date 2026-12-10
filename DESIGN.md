@@ -113,7 +113,7 @@ One ink runs through everything: **petrol `#0D3A36`**. It is the text colour on 
 **Per surface:**
 - **Marketing site.** Cheque-mint paper with white slips, plus `inkSoft #355650` for secondary text. Light only: "the page is a piece of paper".
 - **Docs.** Lighter mint paper `#F3F8F5` with white cards in light mode. Dark mode runs on deep petrol `#0A2623`, with mint as the brand and a pink-red `#FF93AE` for danger.
-- **App.** Warm paper (`#F3EDE2` page, `#FBF8F2` sheet), because people work in it for hours. It adds working state colours: amber `#87470A` for needs-you, green `#2E6A3C` for done, slate `#2D4E73` for info, and red `#A12820` for errors. Light only. The petrol ink is unchanged.
+- **App.** Warm paper (`#F3EDE2` page, `#FBF8F2` sheet), because people work in it for hours. It adds working state colours: amber `#87470A` for needs-you, green `#2E6A3C` for done, slate `#2D4E73` for info, and red `#A12820` for errors. Dark mode follows the system preference: deep warm-black paper, mint as the accent and the slip still white. The petrol ink is unchanged in light mode.
 
 **Rules for every surface:**
 - Each surface has one token file, and no hex lives anywhere else: `src/tokens.json`, `site/tokens.json`, or the `--nb-*` variables for the docs. The exceptions are files that cannot read a variable, such as the favicon and the theme-color meta.
@@ -217,7 +217,7 @@ Stars, tags and a note belong to every document. Star and tag changes run at onc
 
 The rest of the app's system is the work-list model (`src/worklist.ts`), the one row component (`src/row.ts`), keyboard shortcuts with a `?` sheet (`src/keys.ts`), and cross-document view transitions. `docs/ARCHITECTURE.md` describes each of them. The decisions and the options ruled out are in `docs/app-v4/` and `.trail/learnings/`.
 
-**Known gap:** on a phone, an older CSS rule in `src/ui.ts` still hides the receipt's Approve bar while a field has focus, and `test/app-shell.test.ts` asserts it. The intended rule is that Approve stays above the keyboard.
+On a phone, Approve stays above the keyboard while a field has focus: the receipt page sizes with the keyboard (`interactive-widget=resizes-content`) and a small script writes its height to `--kb` (`src/ui.ts`), which lifts the bar. Typing hides the tab bar, never the Approve bar.
 
 ## 4. Shared standards
 

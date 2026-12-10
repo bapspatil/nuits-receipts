@@ -1,5 +1,6 @@
 import { ICON_PNG } from './app-icons';
-import { PALETTE } from './tokens';
+import { PALETTE, THEME_COLOR_DARK } from './tokens';
+export { THEME_COLOR_DARK };
 
 // What the install needs: a manifest, icons, and a service worker that only answers
 // when the phone is offline, or when another app shares files to it. It caches no app

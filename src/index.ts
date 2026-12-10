@@ -10,7 +10,8 @@ import {
   sentPackageZip,
   snapshotPackage,
 } from './files';
-import { markAction, removeSearch, saveSearch } from './marks';
+import { bulkMarksUndo, markAction, removeSearch, saveSearch } from './marks';
+import { loadSample, removeSample } from './sample';
 import { parseItem } from './archive';
 import { fileResponse } from './serve';
 import { PDF_JS, PDF_WORKER_JS, VIEWER_JS, VIEWER_VERSION } from './viewer';
@@ -40,7 +41,9 @@ import {
   escape,
   page,
   exportCsv,
+  exportCsvFor,
   exportSalesCsv,
+  exportSalesCsvFor,
   month,
   navCounts,
   SPECULATION_RULES,
@@ -72,7 +75,17 @@ import {
 import { FONT_FILES } from './fonts';
 import { isReady, needsReview } from './flags';
 import { clearBankReview, matchable, reconcile, SET_REQUIRED_SQL, type Transaction } from './banking';
-import { candidatesFor, fits, linkMatch, matchLikely, receiptName, resolvePick, unlinkMatches } from './match';
+import {
+  fits,
+  linkMatch,
+  linkSplitMatch,
+  linksOf,
+  matchLikely,
+  receiptName,
+  resolvePick,
+  splitPool,
+  unlinkMatches,
+} from './match';
 import { signer, type Signer } from './signing';
 import { createAccount, renameAccount, confirmTransfer, undoTransfer } from './accounts';
 import { importPreview, confirmImport } from './imports';
@@ -87,7 +100,20 @@ import { discardReceipts, receiptIds, restoreReceipts } from './discard';
 import { parseUndo, undo, undoAt, withUndo, type UndoAt, type UndoOp } from './undo';
 import { resetSetting, saveSetup, SETUP_SCOPE } from './setup';
 import { arrivalMonth } from './arrival';
-import { markSent, options, packageZip, query, unmarkSent } from './package';
+import {
+  markPeriodSent,
+  markSent,
+  options,
+  packageZip,
+  packageZipPeriod,
+  periodKeyFor,
+  periodLabel,
+  periodMonths,
+  query,
+  unmarkPeriodSent,
+  unmarkSent,
+  type PeriodKind,
+} from './package';
 import { withDone, type EventKey } from './events';
 import {
   cursorFor,
@@ -180,6 +206,7 @@ const UNDO_PLACE: Record<UndoOp, 'receipts' | 'bank' | 'settings'> = {
   paid: 'receipts',
   exempt: 'bank',
   require: 'bank',
+  ask: 'bank',
   match: 'bank',
   unmatch: 'bank',
   deleteRule: 'settings',
@@ -311,6 +338,14 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
     requireInput(request.headers.get('Origin') === url.origin, 'Origin does not match', 403);
   }
   if (request.method === 'POST' && path === '/upload') return uploadFiles(request, env);
+  if (request.method === 'POST' && path === '/sample/load') {
+    const { month: sampleMonth } = await loadSample(env);
+    return redirect(withDone('sampleLoaded', `/?month=${sampleMonth}`, { month: sampleMonth }));
+  }
+  if (request.method === 'POST' && path === '/sample/remove') {
+    const removed = await removeSample(env);
+    return redirect(removed ? withDone('sampleRemoved', '/') : '/');
+  }
   if (request.method === 'GET' && path === '/')
     return home(
       env,
@@ -404,19 +439,49 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
     const state = listState(await formData(request, 4096), RECEIPTS_TODO);
     return redirect(listUrl(state, { done: { event: 'merged', params: { n: await mergeDuplicates(env) } } }));
   }
-  if (request.method === 'GET' && path === '/month/package.zip')
-    return packageZip(env, month(url.searchParams.get('month')), options(url.searchParams), url.origin + base);
+  const periodOf = (value: unknown): PeriodKind | null => (value === 'quarter' || value === 'year' ? value : null);
+  if (request.method === 'GET' && path === '/month/package.zip') {
+    const anchor = month(url.searchParams.get('month')),
+      period = periodOf(url.searchParams.get('period'));
+    return period
+      ? packageZipPeriod(env, period, anchor, options(url.searchParams), url.origin + base)
+      : packageZip(env, anchor, options(url.searchParams), url.origin + base);
+  }
   if (request.method === 'POST' && path === '/month/sent') {
     const form = await formData(request, 4096),
-      selected = month(String(form.get('month') ?? ''));
+      selected = month(String(form.get('month') ?? '')),
+      period = periodOf(form.get('period'));
+    if (period) {
+      const at = await markPeriodSent(env, period, selected, String(form.get('receipts_hash') ?? ''), 'download');
+      return redirect(
+        withDone('sent', `/?month=${selected}&period=${period}#send`, {
+          at,
+          month: selected,
+          period,
+          label: periodLabel(period, selected),
+        }),
+      );
+    }
     const at = await markSent(env, selected, String(form.get('receipts_hash') ?? ''), 'download');
     ctx.waitUntil(snapshotPackage(env, selected, at, url.origin + base).catch(() => undefined));
     return redirect(withDone('sent', `/?month=${selected}#send`, { at }));
   }
   if (request.method === 'POST' && path === '/month/sent/undo') {
     const form = await formData(request, 4096),
-      selected = month(String(form.get('month') ?? ''));
-    await unmarkSent(env, selected, String(form.get('at') ?? ''));
+      selected = month(String(form.get('month') ?? '')),
+      period = periodOf(form.get('period')),
+      at = String(form.get('at') ?? '');
+    if (period) {
+      await unmarkPeriodSent(env, period, selected, at);
+      return redirect(
+        withDone('sentUndone', `/?month=${selected}&period=${period}#send`, {
+          month: selected,
+          period,
+          label: periodLabel(period, selected),
+        }),
+      );
+    }
+    await unmarkSent(env, selected, at);
     return redirect(withDone('sentUndone', `/?month=${selected}#send`));
   }
   if (request.method === 'POST' && path === '/month/onedrive-upload') {
@@ -484,8 +549,13 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
     return new Response(BULK_JS, {
       headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'private, max-age=300' },
     });
-  if (request.method === 'GET' && path === '/export-sales.csv')
-    return exportSalesCsv(env, month(url.searchParams.get('month')), url.origin + base);
+  if (request.method === 'GET' && path === '/export-sales.csv') {
+    const anchor = month(url.searchParams.get('month')),
+      period = periodOf(url.searchParams.get('period'));
+    return period
+      ? exportSalesCsvFor(env, periodMonths(period, anchor), periodKeyFor(period, anchor), url.origin + base)
+      : exportSalesCsv(env, anchor, url.origin + base);
+  }
   if (request.method === 'GET' && path === '/assets/grain.svg')
     return new Response(GRAIN_SVG, {
       headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'private, max-age=86400' },
@@ -531,8 +601,13 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
     return importPreview(env, await formData(request, Math.ceil((MAX_CSV_BYTES * 4) / 3) + 64 * 1024));
   if (request.method === 'POST' && path === '/imports/csv/confirm')
     return confirmImport(env, await formData(request, Math.ceil((MAX_CSV_BYTES * 4) / 3) + 64 * 1024));
-  if (request.method === 'GET' && path === '/export.csv')
-    return exportCsv(env, month(url.searchParams.get('month')), url.origin + base);
+  if (request.method === 'GET' && path === '/export.csv') {
+    const anchor = month(url.searchParams.get('month')),
+      period = periodOf(url.searchParams.get('period'));
+    return period
+      ? exportCsvFor(env, periodMonths(period, anchor), periodKeyFor(period, anchor), url.origin + base)
+      : exportCsv(env, anchor, url.origin + base);
+  }
   if (request.method === 'POST' && path === '/accounts') {
     const form = await formData(request, 4096);
     await createAccount(env.DB, {
@@ -671,6 +746,8 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
     return redirect(await addDocument(env, await formData(request, MAX_PDF_BYTES + 64 * 1024)));
   if (request.method === 'POST' && /^\/marks\/(star|tag|untag|note)$/.test(path))
     return redirect(await markAction(env, path, await formData(request, 8192)));
+  if (request.method === 'POST' && path === '/marks/bulk-undo')
+    return redirect(await bulkMarksUndo(env, await formData(request, 4096)));
   if (request.method === 'POST' && path === '/searches')
     return redirect(await saveSearch(env, await formData(request, 4096)));
   const search = path.match(/^\/searches\/(\d{1,9})\/delete$/);
@@ -698,6 +775,35 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
       ...(view === 'inline' ? { 'Content-Security-Policy': INLINE_CSP } : {}),
     });
   }
+  // Stamping a missing receipt as asked for (the email itself goes from the
+  // owner's own mail, by the prefilled link on the row).
+  const askFor = path.match(/^\/payments\/([a-f0-9]{64})\/ask$/);
+  if (request.method === 'POST' && askFor?.[1]) {
+    const form = await formData(request, 4096),
+      to = String(form.get('asked_to') ?? '').trim();
+    requireInput(!to || plausibleEmail(to), 'That email does not look right', 422, 'asked_to');
+    const [transaction, cursor] = await Promise.all([
+      env.DB.prepare(
+        "SELECT t.* FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE t.id=? AND i.status='complete'",
+      )
+        .bind(askFor[1])
+        .first<Transaction>(),
+      cursorOf(env, LIST_DEFS.bank!, [askFor[1]]),
+    ]);
+    requireInput(transaction, 'Payment not found', 404);
+    const at = undoAt();
+    await withUndo(env, { at, op: 'ask', ids: [transaction.id] }, [
+      env.DB.prepare(
+        "UPDATE bank_transactions SET receipt_asked_at=?,receipt_asked_to=COALESCE(?,receipt_asked_to) WHERE id=? AND EXISTS(SELECT 1 FROM imports WHERE id=bank_transactions.import_id AND status='complete')",
+      ).bind(at, to || null, transaction.id),
+    ]);
+    return redirect(
+      await landing(env, bankList(form, transaction), cursor, {
+        event: 'receiptAsked',
+        params: { name: transaction.merchant, at, op: 'ask' },
+      }),
+    );
+  }
   const payment = path.match(/^\/payments\/([a-f0-9]{64})$/);
   if (request.method === 'POST' && payment?.[1]) {
     const form = await formData(request, 4096),
@@ -719,6 +825,7 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
       at = undoAt();
     const [changed] = await withUndo(env, { at, op, ids: [transaction.id] }, [
       env.DB.prepare(`${SET_REQUIRED_SQL} AND id=?`).bind(Number(required), transaction.id),
+      env.DB.prepare('DELETE FROM match_links WHERE transaction_id=?').bind(transaction.id),
     ]);
     requireInput(
       changed?.meta.changes === 1,
@@ -753,22 +860,34 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
       at = undoAt();
     if (unlink) await unlinkMatches(env, [id], at);
     else {
-      // Money out pairs with a receipt, money in with a sales invoice.
+      // Money out pairs with a receipt, money in with an invoice. A payment
+      // with no link yet takes its first receipt (which may already be paid
+      // in part elsewhere, or refunds one); a payment with a link takes one
+      // more receipt, for a share the form states and the rest spares.
       const credit = transaction.amount_minor > 0;
       requireInput(
-        form.get('action') === 'link' &&
-          !transaction.receipt_id &&
-          transaction.amount_minor !== 0 &&
-          transaction.receipt_required,
+        form.get('action') === 'link' && transaction.amount_minor !== 0 && transaction.receipt_required,
         'Payment cannot be linked',
       );
+      const links = await linksOf(env, transaction.id);
+      const linkedIds = new Set(links.map((l) => l.receipt_id));
+      if (transaction.receipt_id) linkedIds.add(transaction.receipt_id);
       // An id from a button, or the label the person picked or typed in the search box.
-      const raw = String(form.get('receipt_id') ?? '').trim();
+      const raw = String(form.get('receipt_id') ?? '')
+        .trim()
+        .replace(/ · already matched$/, '');
+      const pool = credit
+        ? [...(await splitPool(env, 'sales')), ...(await splitPool(env, 'expense'))]
+        : await splitPool(env, 'expense');
       const row = await getReceipt(
         env,
         /^[a-f0-9]{64}$/.test(raw)
           ? raw
-          : resolvePick(raw, await candidatesFor(env, transaction), transaction.booking_date.slice(0, 4)),
+          : resolvePick(
+              raw,
+              pool.filter((r) => !linkedIds.has(r.id)),
+              transaction.booking_date.slice(0, 4),
+            ),
       );
       requireInput(
         !row.duplicate_of && !row.discarded_at && matchable(row),
@@ -776,31 +895,55 @@ async function route(request: Request, env: Env, base: string, ctx: Waiter): Pro
         422,
         'receipt_id',
       );
-      requireInput(
-        row.kind === (credit ? 'sales' : 'expense'),
-        credit
-          ? 'Money in can only be matched to an invoice you sent'
-          : 'A payment out needs a receipt, not a sales invoice',
-        422,
-        'receipt_id',
-      );
-      const rules = (await env.DB.prepare('SELECT * FROM vendor_rules').all<Rule>()).results;
-      requireInput(
-        fits(row, transaction, rules, config(env).tuning) || form.get('confirm_exception') === 'yes',
-        'Confirm match exceptions',
-        422,
-        'confirm_exception',
-      );
-      try {
-        requireInput(await linkMatch(env, transaction, row, at), 'Match changed. Reload.', 409);
-        await env.DB.prepare('DELETE FROM match_rejections WHERE transaction_id=? AND receipt_id=?')
-          .bind(transaction.id, row.id)
-          .run();
-      } catch (error) {
-        if (error instanceof Error && error.message.includes('UNIQUE constraint'))
-          throw new InputError('Receipt is already matched', 409);
-        throw error;
+      requireInput(!linkedIds.has(row.id), 'That receipt is already matched to this payment', 409, 'receipt_id');
+      const confirm = form.get('confirm_exception') === 'yes';
+      if (linkedIds.size) {
+        requireInput(
+          row.kind === (credit ? 'sales' : 'expense'),
+          credit
+            ? 'Money in can only be matched to an invoice you sent'
+            : 'A payment out needs a receipt, not a sales invoice',
+          422,
+          'receipt_id',
+        );
+        const shareText = String(form.get('share') ?? '').trim();
+        const share = /^\d{1,7}([.,]\d{1,2})?$/.test(shareText)
+          ? Math.round(Number(shareText.replace(',', '.')) * 100)
+          : null;
+        requireInput(share !== null && share > 0, 'Give this receipt its share of the payment', 422, 'share');
+        // The first link stands for the payment; the shares besides it may not pass what is left.
+        const allocated = links
+          .filter((l) => l.receipt_id !== transaction.receipt_id)
+          .reduce((sum, l) => sum + Math.abs(l.amount_minor ?? 0), 0);
+        requireInput(
+          allocated + share! <= Math.abs(transaction.amount_minor),
+          'That share is more than the payment has left',
+          422,
+          'share',
+        );
+        requireInput(await linkSplitMatch(env, transaction, row, share!, at), 'Match changed. Reload.', 409);
+      } else {
+        // A refund: money in against a receipt, only when the person confirms the pair.
+        requireInput(
+          row.kind === (credit ? 'sales' : 'expense') || (credit && row.kind === 'expense' && confirm),
+          credit
+            ? 'Money in can only be matched to an invoice you sent'
+            : 'A payment out needs a receipt, not a sales invoice',
+          422,
+          'receipt_id',
+        );
+        const rules = (await env.DB.prepare('SELECT * FROM vendor_rules').all<Rule>()).results;
+        requireInput(
+          fits(row, transaction, rules, config(env).tuning) || confirm,
+          'Confirm match exceptions',
+          422,
+          'confirm_exception',
+        );
+        requireInput(await linkMatch(env, transaction, row, at, confirm), 'Match changed. Reload.', 409);
       }
+      await env.DB.prepare('DELETE FROM match_rejections WHERE transaction_id=? AND receipt_id=?')
+        .bind(transaction.id, row.id)
+        .run();
     }
     await clearBankReview(env);
     const done = {
@@ -955,6 +1098,8 @@ async function bulkAction(request: Request, env: Env, run: typeof receiptsBulk, 
     throw error;
   }
 }
+// A plain sender-shaped address, for the ask form's optional email field.
+const plausibleEmail = (v: string) => v.length <= 254 && /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/.test(v);
 const fonts = new Map<string, Uint8Array>();
 function fontBytes(name: string): Uint8Array {
   let bytes = fonts.get(name);

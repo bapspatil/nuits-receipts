@@ -47,6 +47,13 @@ const logged = (p: URLSearchParams): Undo | null => {
     }
   );
 };
+// The Undo of a bulk mark: its snapshots in the undo log, by their time (src/marks.ts).
+const bulkMarksUndo = (p: URLSearchParams): Undo | null => {
+  const at = p.get('at') ?? '';
+  return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(at) && count(p, 'n') > 0
+    ? { action: '/marks/bulk-undo', fields: { at } }
+    : null;
+};
 // The Undo of a mark (a star or a tag): the same route with the opposite value, back to the page.
 const ITEM = /^(?:[rmds]:[A-Za-z0-9_-]{1,80}|p:\d{4}-\d{2}@[0-9T:.Z+-]{10,40})$/;
 const markUndo = (p: URLSearchParams, action: string, fields: Record<string, string>): Undo | null => {
@@ -67,6 +74,7 @@ const UNDONE: Record<UndoOp, (n: number) => string> = {
   deleteRule: () => 'The rule is back.',
   settings: () => 'Your settings are back as they were.',
   import: (n) => `Removed ${plural(n, 'payment')} of that import.`,
+  ask: (n) => `${plural(n, 'payment')} no longer marked as asked.`,
 };
 const date = (value: string | null) =>
   value && /^\d{4}-\d\d-\d\d$/.test(value)
@@ -158,6 +166,25 @@ export const EVENTS = {
     undo: (p) => markUndo(p, '/marks/tag', { tag: words(p, 'tag', '') }),
   },
   noteSaved: { text: () => 'Note saved.' },
+  // Bulk marks on Home's bar. Read again and Move have no Undo; these do, by snapshot.
+  starredMany: {
+    text: (p) =>
+      (count(p, 'n') ? `Starred ${plural(count(p, 'n'), 'document')}.` : 'Nothing was starred.') + skipped(p),
+    undo: bulkMarksUndo,
+  },
+  unstarredMany: {
+    text: (p) =>
+      (count(p, 'n') ? `Star removed from ${plural(count(p, 'n'), 'document')}.` : 'Nothing changed.') + skipped(p),
+    undo: bulkMarksUndo,
+  },
+  taggedMany: {
+    text: (p) =>
+      (count(p, 'n')
+        ? `Tagged ${plural(count(p, 'n'), 'document')} #${words(p, 'tag', 'tag')}.`
+        : 'Nothing was tagged.') + skipped(p),
+    undo: bulkMarksUndo,
+  },
+  marksUndone: { text: (p) => (count(p, 'n') ? `${plural(count(p, 'n'), 'document')} back as they were.` : 'Undone.') },
   searchSaved: { text: (p) => `Saved \u201c${words(p, 'name', 'search')}\u201d to your folders.` },
   searchRemoved: { text: () => 'Search removed from your folders.' },
   documentAdded: { text: () => 'Document added. Its words are searchable now.' },
@@ -325,6 +352,10 @@ export const EVENTS = {
     text: (p) => `${words(p, 'name', 'That payment')} needs a receipt again.`,
     undo: logged,
   },
+  receiptAsked: {
+    text: (p) => `Asked ${words(p, 'name', 'the seller')} for the receipt.`,
+    undo: logged,
+  },
   transferMade: {
     text: (p) => `${words(p, 'name', 'That payment')} is now a transfer between your own accounts.`,
     undo: (p) => {
@@ -359,16 +390,22 @@ export const EVENTS = {
   // ---------- Month ----------
   // Undo drops that one send, so the month is back as it was before: the earlier send, or not sent.
   sent: {
-    text: (p) => `Marked ${monthLabel(p.get('month'))} as sent.`,
+    text: (p) => `Marked ${words(p, 'label', monthLabel(p.get('month')))} as sent.`,
     undo: (p) => {
       const at = p.get('at') ?? '',
-        month = p.get('month') ?? '';
+        month = p.get('month') ?? '',
+        period = p.get('period') ?? '';
       return /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(at) && MONTH.test(month)
-        ? { action: '/month/sent/undo', fields: { month, at } }
+        ? {
+            action: '/month/sent/undo',
+            fields: { month, at, ...(period === 'quarter' || period === 'year' ? { period } : {}) },
+          }
         : null;
     },
   },
-  sentUndone: { text: (p) => `${monthLabel(p.get('month'))} is not marked as sent any more.` },
+  sentUndone: {
+    text: (p) => `${words(p, 'label', monthLabel(p.get('month')))} is not marked as sent any more.`,
+  },
   driveDone: { text: () => 'Uploaded to OneDrive. Marked as sent.' },
   driveMore: {
     text: (p) =>
@@ -393,6 +430,10 @@ export const EVENTS = {
       `${words(p, 'label', 'That setting')} is back to ${p.get('to') === 'deploy' ? 'the value set when deployed' : 'the built-in default'}.`,
     section: (p) => GROUP_SECTION[p.get('group') ?? ''] ?? null,
   },
+  sampleLoaded: {
+    text: (p) => `Sample month loaded for ${monthLabel(p.get('month'))}. Remove it whenever you are done.`,
+  },
+  sampleRemoved: { text: () => 'Sample data removed.' },
   accountCreated: { text: () => 'Account created.', section: () => 'accounts' },
   accountRenamed: { text: (p) => `Renamed to ${words(p, 'name', 'the new name')}.`, section: () => 'accounts' },
   oneDriveConnected: { text: () => 'Microsoft account connected.', section: () => 'onedrive' },

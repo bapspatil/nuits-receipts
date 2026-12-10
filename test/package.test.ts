@@ -193,7 +193,7 @@ test('ZIP streams originals byte for byte with index, headers and exact length',
   expect(index.data[0]!.original_link).toBe(`http://localhost/originals/${r.pdf.id}`);
   const missing = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(entries[1]!.data);
   expect(missing).toMatch(
-    /^﻿date,paid_to,amount,currency,account,reference\r?\n2026-10-09,Synthetic Shop,42.00,EUR,holvi,/,
+    /^﻿date,paid_to,amount,currency,account,reference,asked_on,asked_to\r?\n2026-10-09,Synthetic Shop,42.00,EUR,holvi,/,
   );
   // The CSV export itself is unchanged.
   const exported = Papa.parse<Record<string, string>>(

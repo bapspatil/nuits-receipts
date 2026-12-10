@@ -40,7 +40,7 @@ One Worker, server-rendered HTML, no cron jobs or queues:
 ## Find any document
 
 - **Folders that build themselves.** Home's drawer lists Everything, Starred, Recently opened, Saved searches, each year (as tabbed dividers) with its months, kinds, sellers, clients and tags. Each folder is a filter over your data, so nothing can be misfiled. Links such as `/?in=year:2026` or `/?in=vendor:Hetzner` open one directly.
-- **Search.** Seller, client, invoice number, filename, sender, subject, amounts, dates, and the words inside PDFs. There is no OCR of photos and no extra AI cost. Try `42.50`, `>100`, `100-200`, `march 2026`, `2026-03`, `kind:sales`, `tag:travel` or a quoted phrase.
+- **Search.** Seller, client, invoice number, filename, sender, subject, amounts, dates, and the words inside PDFs. There is no OCR of photos and no extra AI cost. Try `42.50`, `>100`, `100-200`, `march 2026`, `2026-03`, `kind:sales`, `tag:travel`, `is:unmatched` or a quoted phrase. The filters a query carries show as chips under the field, each removable.
 - **Quick find.** `Cmd+K` (`Ctrl+K` off a Mac) on any page opens a box with the first matches as you type.
 - **Read it in the app.** A PDF viewer of our own, built on a self-hosted PDF.js: zoom, fit, rotate, thumbnails, find in the PDF and print. No third-party viewer is involved. On a computer, an opened document shows in a preview pane beside the list.
 - **Stars, tags and notes** on every document, saved searches in the drawer, and **Download folder** for a ZIP of any folder or search (up to 900 files, with an index CSV).

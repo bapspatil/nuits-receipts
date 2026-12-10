@@ -41,7 +41,12 @@ export function render(tokens) {
   const components = Object.entries(tokens.component).map(([k, v]) => [k, ref(v)]);
   const phone = Object.entries(tokens.phone ?? {}).map(([k, v]) => [k, ref(v)]);
   const small = phone.length ? `@media(max-width:720px){:root{${phone.map(([k, v]) => `--${k}:${v};`).join('')}}}` : '';
-  const css = `:root{${group('primitives', primitives)}${group('semantic', roles)}${group('component', components)}}${small}`;
+  // Dark mode: the same semantic names, literal values, following the system preference.
+  const darkEntries = Object.entries(tokens.dark ?? {}).filter(([k, v]) => k !== '_comment' && typeof v === 'string');
+  const dark = darkEntries.length
+    ? `@media(prefers-color-scheme:dark){:root{${darkEntries.map(([k, v]) => `--${k}:${v};`).join('')}}}`
+    : '';
+  const css = `:root{${group('primitives', primitives)}${group('semantic', roles)}${group('component', components)}}${small}${dark}`;
   const palette = Object.fromEntries(Object.entries(colors).map(([k, v]) => [k, v.hex]));
   return `// Generated from src/tokens.json by scripts/app-tokens.mjs. Do not edit by hand.
 // Change the source and run \`bun run tokens\`.
@@ -49,6 +54,9 @@ export function render(tokens) {
 // The :root block of custom properties, in three layers.
 export const TOKENS_CSS =
   ${JSON.stringify(css)};
+
+// The page colour in dark mode, for the two theme-color metas.
+export const THEME_COLOR_DARK = ${JSON.stringify(tokens.dark?.['surface-page'] ?? '')};
 
 // The primitive colours as hex, for the places CSS variables cannot reach (the tab icon).
 export const PALETTE = ${JSON.stringify(palette, null, 2)} as const;

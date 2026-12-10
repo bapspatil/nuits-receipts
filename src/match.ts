@@ -2,7 +2,19 @@
 // pair is compared for the person, the searchable picker's labels, and the
 // bulk "Match all likely" write. The single-match route in index.ts uses the
 // same fits() and linkMatch().
-import { creditFit, eligible, lookalike, matchable, MATCHABLE_SQL, openSales, type Transaction } from './banking';
+import {
+  creditFit,
+  eligible,
+  linkId,
+  lookalike,
+  matchable,
+  matchLinkInsert,
+  MATCHABLE_SQL,
+  openSales,
+  type MatchLink,
+  type Transaction,
+} from './banking';
+import { readySql } from './flags';
 import { InputError, money, normalize, withinWindow, type Receipt, type Rule, type Tuning } from './domain';
 import { aliased, nameScore } from './matcher';
 import type { Env } from './env';
@@ -18,8 +30,33 @@ export function receiptName(r: Receipt): string {
 export async function matchableReceipts(env: Env): Promise<Receipt[]> {
   return (
     await env.DB.prepare(
-      `SELECT * FROM receipts WHERE kind='expense' AND duplicate_of IS NULL AND discarded_at IS NULL AND status IN ('ready','needs_review') AND id NOT IN (SELECT receipt_id FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE receipt_id IS NOT NULL AND i.status='complete') ORDER BY issue_date DESC,id`,
+      `SELECT * FROM receipts WHERE kind='expense' AND duplicate_of IS NULL AND discarded_at IS NULL AND status IN ('ready','needs_review') AND id NOT IN (SELECT receipt_id FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE receipt_id IS NOT NULL AND i.status='complete') AND id NOT IN (SELECT receipt_id FROM match_links) ORDER BY issue_date DESC,id`,
     ).all<Receipt>()
+  ).results;
+}
+
+// Every receipt a payment could still take, matched elsewhere or not: the
+// split pickers offer these, and the handler refuses ones already linked to
+// the payment itself. Money out takes receipts; money in takes invoices it
+// sent and, for a refund confirmed by hand, expense receipts.
+export async function splitPool(env: Env, kind: 'expense' | 'sales'): Promise<Receipt[]> {
+  const where =
+    kind === 'expense'
+      ? `kind='expense' AND status IN ('ready','needs_review')`
+      : `kind='sales' AND (${readySql()} OR (status='needs_review' AND review_reasons_json='["missing_eur"]'))`;
+  return (
+    await env.DB.prepare(
+      `SELECT * FROM receipts WHERE ${where} AND duplicate_of IS NULL AND discarded_at IS NULL ORDER BY issue_date DESC,id`,
+    ).all<Receipt>()
+  ).results;
+}
+
+// The payment's links: its first receipt (receipt_id) and every split besides.
+export async function linksOf(env: Env, transactionId: string): Promise<MatchLink[]> {
+  return (
+    await env.DB.prepare('SELECT * FROM match_links WHERE transaction_id=? ORDER BY matched_at,id')
+      .bind(transactionId)
+      .all<MatchLink>()
   ).results;
 }
 // What a payment can be matched to: receipts for money out, invoices you sent for money in.
@@ -160,16 +197,61 @@ export const matchAllLabel = (n: number): string => (n === 1 ? 'Match the likely
 // The guarded write for POST /matches and Match all: it applies only while the pair is still open.
 // free: also only while no other payment holds the receipt, so a batch of them never trips the
 // UNIQUE receipt_id and stops the rest.
-function linkWrite(env: Env, t: Transaction, r: Receipt, at: string, free = false): D1PreparedStatement {
+function linkWrite(
+  env: Env,
+  t: Transaction,
+  r: Receipt,
+  at: string,
+  free = false,
+  instalment = false,
+): D1PreparedStatement {
   const credit = t.amount_minor > 0;
+  // Free, and claimed by no other payment since the page was drawn, unless
+  // the person confirmed this payment as another part of the same receipt.
+  const unclaimed =
+    free || instalment ? '' : ' AND NOT EXISTS(SELECT 1 FROM bank_transactions o WHERE o.receipt_id=?4 AND o.id<>?3)';
   return env.DB.prepare(
-    `UPDATE bank_transactions SET receipt_id=?,match_method='manual',matched_at=? WHERE id=? AND receipt_id IS NULL AND receipt_required=1 AND ${credit ? 'amount_minor>0' : 'amount_minor<0'} AND EXISTS(SELECT 1 FROM imports WHERE id=bank_transactions.import_id AND status='complete') AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND kind=? AND revision=? AND duplicate_of IS NULL AND discarded_at IS NULL AND ${MATCHABLE_SQL})${free ? ' AND NOT EXISTS(SELECT 1 FROM bank_transactions o WHERE o.receipt_id=?4)' : ''}`,
+    `UPDATE bank_transactions SET receipt_id=?,match_method='manual',matched_at=? WHERE id=? AND receipt_id IS NULL AND receipt_required=1 AND ${credit ? 'amount_minor>0' : 'amount_minor<0'} AND EXISTS(SELECT 1 FROM imports WHERE id=bank_transactions.import_id AND status='complete') AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND kind=? AND revision=? AND duplicate_of IS NULL AND discarded_at IS NULL AND ${MATCHABLE_SQL})${free ? ' AND NOT EXISTS(SELECT 1 FROM bank_transactions o WHERE o.receipt_id=?4)' : unclaimed}`,
   ).bind(r.id, at, t.id, r.id, r.kind, r.revision);
 }
-// One match, with its Undo; true when the pair was still open.
-export async function linkMatch(env: Env, t: Transaction, r: Receipt, at: UndoAt): Promise<boolean> {
-  const [result] = await withUndo(env, { at, op: 'match', ids: [t.id] }, [linkWrite(env, t, r, at)]);
+// The log row that marks a link as created by this action, so Undo takes
+// exactly it off (src/undo.ts FIRST). after_json is preset so the seal leaves it.
+function linkLog(env: Env, at: string, t: Transaction, r: Receipt): D1PreparedStatement {
+  return env.DB.prepare(
+    "INSERT INTO undo_log(at,op,tbl,row_id,before_json,after_json) VALUES (?,'match','match_links',?,'null','{}') ON CONFLICT DO NOTHING",
+  ).bind(at, linkId(t.id, r.id));
+}
+// One match, with its Undo; true when the pair was still open. The payment's
+// amount is the link's amount: the whole payment stands behind this receipt.
+export async function linkMatch(
+  env: Env,
+  t: Transaction,
+  r: Receipt,
+  at: UndoAt,
+  instalment = false,
+): Promise<boolean> {
+  const [result] = await withUndo(env, { at, op: 'match', ids: [t.id] }, [
+    linkWrite(env, t, r, at, false, instalment),
+    matchLinkInsert(env, t.id, r.id, t.amount_minor, 'manual', at),
+    linkLog(env, at, t, r),
+  ]);
   return result?.meta.changes === 1;
+}
+// One more receipt on a payment that already has one, for the share the
+// handler checked against what the payment has left. The first link stands.
+export async function linkSplitMatch(
+  env: Env,
+  t: Transaction,
+  r: Receipt,
+  shareMinor: number,
+  at: UndoAt,
+): Promise<boolean> {
+  const signed = t.amount_minor < 0 ? -Math.abs(shareMinor) : Math.abs(shareMinor);
+  const [, inserted] = await withUndo(env, { at, op: 'match', ids: [t.id] }, [
+    matchLinkInsert(env, t.id, r.id, signed, 'manual', at),
+    linkLog(env, at, t, r),
+  ]);
+  return inserted?.meta.changes === 1;
 }
 
 export const BULK_MAX = 100;
@@ -196,11 +278,16 @@ export async function matchLikely(
     if (!t || !r || t.amount_minor >= 0 || r.kind !== 'expense' || r.duplicate_of || r.discarded_at || !matchable(r))
       continue;
     if (!fits(r, t, rules, tuning) || t.receipt_id || !t.receipt_required) continue;
-    writes.push(linkWrite(env, t, r, at, true));
+    writes.push(
+      linkWrite(env, t, r, at, true),
+      matchLinkInsert(env, t.id, r.id, t.amount_minor, 'manual', at),
+      linkLog(env, at, t, r),
+    );
     ids.push(t.id);
   }
   const results = await withUndo(env, { at, op: 'match', ids }, writes);
-  const matched = results.filter((r) => r.meta.changes === 1).length;
+  // Each pair wrote three statements; the first of each three is the match itself.
+  const matched = results.filter((r, i) => i % 3 === 0 && r.meta.changes === 1).length;
   return { matched, skipped: Math.min(pairs.length, BULK_MAX) - matched };
 }
 // Takes the matches off these payments, with their Undo. Taken apart by the owner, so the
@@ -209,13 +296,16 @@ export async function unlinkMatches(env: Env, ids: readonly string[], at: UndoAt
   const picked =
     "id IN (SELECT value FROM json_each(?)) AND receipt_id IS NOT NULL AND EXISTS(SELECT 1 FROM imports WHERE id=bank_transactions.import_id AND status='complete')";
   const list = JSON.stringify(ids);
-  const [, unlinked] = await withUndo(env, { at, op: 'unmatch', ids }, [
+  const results = await withUndo(env, { at, op: 'unmatch', ids }, [
     env.DB.prepare(
       `INSERT INTO match_rejections(transaction_id,receipt_id,rejected_at) SELECT id,receipt_id,? FROM bank_transactions WHERE ${picked} ON CONFLICT DO NOTHING`,
     ).bind(at, list),
     env.DB.prepare(
+      `DELETE FROM match_links WHERE transaction_id IN (SELECT value FROM json_each(?1)) AND EXISTS(SELECT 1 FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE t.id=match_links.transaction_id AND i.status='complete')`,
+    ).bind(list),
+    env.DB.prepare(
       `UPDATE bank_transactions SET receipt_id=NULL,match_method=NULL,matched_at=NULL WHERE ${picked}`,
     ).bind(list),
   ]);
-  return unlinked?.meta.changes ?? 0;
+  return results[2]?.meta.changes ?? 0;
 }

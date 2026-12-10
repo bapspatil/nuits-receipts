@@ -1,5 +1,5 @@
 import PostalMime from 'postal-mime';
-import { extractText, getDocumentProxy } from 'unpdf';
+import { extractImages, extractText, getDocumentProxy } from 'unpdf';
 import type { Env } from './env';
 import { previousInvoicesAddress } from './settings';
 import { extract, ExtractionFailure, FORWARDED_CONTEXT } from './ai';
@@ -161,6 +161,35 @@ export async function documentText(bytes: Uint8Array, media: string): Promise<st
   requireInput(media.startsWith('image/'), 'unsupported_document');
   return '';
 }
+// The pages of a photo PDF as pictures, largest image on each page: several
+// photos combined into one multi-page receipt (the Add page) have no text
+// layer, so the reader sees the pages themselves. PNGs, up to four pages;
+// tiny images (rules, logos) are not pages of anything.
+export const MAX_PAGE_IMAGES = 4;
+export async function pdfPageImages(bytes: Uint8Array): Promise<{ content_type: string; base64: string }[]> {
+  let proxy: Awaited<ReturnType<typeof getDocumentProxy>>;
+  try {
+    proxy = await getDocumentProxy(bytes.slice(), { useSystemFonts: false, disableFontFace: true });
+  } catch {
+    return [];
+  }
+  try {
+    const out: { content_type: string; base64: string }[] = [];
+    for (let n = 1; n <= Math.min(proxy.numPages, MAX_PAGE_IMAGES); n++) {
+      const images = await extractImages(proxy, n, { format: 'png' }).catch(() => []);
+      const top = images.sort((a, b) => b.width * b.height - a.width * a.height)[0];
+      if (!top || top.width * top.height < 10_000) continue;
+      let binary = '';
+      for (let i = 0; i < top.data.length; i += 0x8000)
+        binary += String.fromCharCode(...top.data.subarray(i, i + 0x8000));
+      out.push({ content_type: 'image/png', base64: btoa(binary) });
+    }
+    return out;
+  } finally {
+    if ('destroy' in proxy && typeof proxy.destroy === 'function') await proxy.destroy();
+  }
+}
+
 // The text of an original that can't be shown as an image (what the reader read), for the receipt
 // page. Null when there is none, or it can't be read.
 export async function readableText(
@@ -321,7 +350,17 @@ export async function processReceipt(
     const original = await env.ORIGINALS.get(claim.original_key);
     requireInput(original, 'original_missing');
     const bytes = new Uint8Array(await original.arrayBuffer());
-    const text = await documentText(bytes, claim.media_type);
+    let text = '';
+    let pageImages: { content_type: string; base64: string }[] | undefined;
+    try {
+      text = await documentText(bytes, claim.media_type);
+    } catch (error) {
+      // A PDF of photos has no words to read: hand the reader its pages instead.
+      if (!(claim.media_type === 'application/pdf' && error instanceof InputError && error.message === 'pdf_no_text'))
+        throw error;
+      pageImages = await pdfPageImages(bytes);
+      if (!pageImages.length) throw error;
+    }
     let context = options.context,
       sender: string | null = null;
     if (claim.email_key) {
@@ -345,7 +384,7 @@ export async function processReceipt(
             base64: btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join('')),
           },
         ]
-      : undefined;
+      : pageImages;
     const extracted = await extract(env, {
       state: state.slice(0, MAX_STATE_CHARS),
       receivedAt: claim.received_at,
@@ -414,6 +453,9 @@ export async function processReceipt(
       ? [
           env.DB.prepare(
             'UPDATE bank_transactions SET receipt_id=NULL,match_method=NULL,matched_at=NULL WHERE receipt_id=? AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND attempt_id=? AND revision=?)',
+          ).bind(id, id, attempt, claim.revision),
+          env.DB.prepare(
+            'DELETE FROM match_links WHERE receipt_id=? AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND attempt_id=? AND revision=?)',
           ).bind(id, id, attempt, claim.revision),
           update,
         ]
@@ -828,6 +870,10 @@ export async function correctReceipt(env: Env, id: string, form: FormData): Prom
     env.DB.prepare(
       "UPDATE bank_transactions SET receipt_id=NULL,match_method=NULL,matched_at=NULL WHERE receipt_id=? AND (?=1 OR match_method IS NOT 'manual') AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND revision=?)",
     ).bind(id, unlinks ? 1 : 0, id, revision),
+    // Its split links go the same way, under the same condition.
+    env.DB.prepare(
+      "DELETE FROM match_links WHERE receipt_id=? AND (?=1 OR match_method IS NOT 'manual') AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND revision=?)",
+    ).bind(id, unlinks ? 1 : 0, id, revision),
     env.DB.prepare(
       `UPDATE receipts SET ${entries.map(([k]) => `${k}=?`).join(',')},product=?,expense_type=?,eur_override_minor=?,eur_override_reason=?,duplicate_of=?,status=?,manual_fields_json=?,review_reasons_json=?,reviewed_at=?,revision=revision+1,attempt_id=NULL,lease_until=NULL,fx_eur_minor=CASE WHEN ? THEN NULL ELSE fx_eur_minor END
       WHERE id=? AND revision=?`,
@@ -850,7 +896,7 @@ export async function correctReceipt(env: Env, id: string, form: FormData): Prom
   const result = approved
     ? await withUndo(env, { at: now, op: 'approve', ids: [id] }, writes)
     : await env.DB.batch(writes);
-  requireInput(result[1]?.meta.changes === 1, 'Stale receipt. Reload before saving.', 409);
+  requireInput(result[2]?.meta.changes === 1, 'Stale receipt. Reload before saving.', 409);
   await cacheFx(env, await getReceipt(env, id));
   await reconcile(env);
   return approved ? now : null;
@@ -927,6 +973,9 @@ export function kindWrites(env: Env, id: string, kind: Kind, revision: number): 
     env.DB.prepare(
       "UPDATE receipts SET kind=?,client=NULL,client_country=NULL,client_vat_id=NULL,vat_treatment=NULL,reference_number=NULL,paid_outside_on=NULL,paid_outside_note=NULL,manual_fields_json='{}',status=CASE WHEN status='processing' THEN status ELSE 'pending' END,revision=revision+1,attempt_id=NULL,lease_until=NULL WHERE id=? AND revision=?",
     ).bind(kind, id, revision),
+    env.DB.prepare(
+      'DELETE FROM match_links WHERE receipt_id=? AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND revision=?)',
+    ).bind(id, id, revision + 1),
   ];
 }
 

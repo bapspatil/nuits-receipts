@@ -183,7 +183,10 @@ export const MESSAGES: Readonly<Record<string, string>> = {
     'Pick one of the receipts in the list. Type a seller, a date or an amount to find it.',
   'More than one receipt fits that': 'More than one receipt fits that. Pick one from the list.',
   'Match changed. Reload.': 'This payment or receipt changed. Reload the page and try again.',
-  'Receipt is already matched': 'That receipt is already matched to another payment.',
+  'That receipt is already matched to this payment': 'That receipt is already matched to this payment.',
+  'Give this receipt its share of the payment': 'Give this receipt its share of the payment.',
+  'That share is more than the payment has left': 'That share is more than the payment has left.',
+  'That email does not look right': 'That email does not look right. Check it and try again.',
   'Vendor rule not found': "We couldn't find that rule. It may have been deleted.",
   'Not found': "We couldn't find that page.",
 
@@ -291,14 +294,12 @@ export const MESSAGES: Readonly<Record<string, string>> = {
   'OneDrive did not start the upload. Try again.': 'OneDrive did not start the upload. Try again.',
   'OneDrive did not finish the upload. Try again.': 'OneDrive did not finish the upload. Try again.',
   'Choose the destination folder in Settings first.': 'Choose the destination folder in Settings first.',
-  'Nothing has changed since you sent this month.': 'Nothing has changed since you sent this month.',
-  "You haven't marked this month as sent yet, so there is nothing to compare with.":
-    "You haven't marked this month as sent yet, so there is nothing to compare with.",
-  'There are no receipts to put in the package for this month.':
-    'There are no receipts to put in the package for this month.',
   'There are no receipts dated in this month to send.': 'There are no receipts dated in this month to send.',
+  'There are no receipts dated in this period to send.': 'There are no receipts dated in this period to send.',
   'This month changed since you opened the page. Reload it, check what you send, then mark it as sent.':
     'This month changed since you opened the page. Reload it, check what you send, then mark it as sent.',
+  'This period changed since you opened the page. Reload it, check what you send, then mark it as sent.':
+    'This period changed since you opened the page. Reload it, check what you send, then mark it as sent.',
   'Settings were changed in another tab or by someone else. Reload and try again.':
     'Settings were changed in another tab or by someone else. Reload and try again.',
 };

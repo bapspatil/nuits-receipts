@@ -10,11 +10,19 @@ import { htmlForm, idFrom, locationOf, request, uploadPdf } from './helpers';
 import { button } from '../src/actions';
 
 const id = (n: number) => n.toString(16).padStart(64, '0');
-type Seed = { status?: string; kind?: string; vendor?: string; net?: number | null; month?: string; client?: string };
+type Seed = {
+  status?: string;
+  kind?: string;
+  vendor?: string;
+  net?: number | null;
+  month?: string;
+  client?: string;
+  due?: string;
+};
 async function receipt(n: number, o: Seed = {}) {
   await env.DB.prepare(
-    `INSERT INTO receipts (id,original_key,filename,media_type,source,received_at,status,kind,vendor,client,invoice_number,issue_date,currency,total_minor,net_minor,vat_minor,vat_rate_bps,review_reasons_json)
-     VALUES (?,?,?,'application/pdf','upload',?,?,?,?,?,?,?,'EUR',?,?,0,0,?)`,
+    `INSERT INTO receipts (id,original_key,filename,media_type,source,received_at,status,kind,vendor,client,invoice_number,issue_date,due_date,currency,total_minor,net_minor,vat_minor,vat_rate_bps,review_reasons_json)
+     VALUES (?,?,?,'application/pdf','upload',?,?,?,?,?,?,?,?,'EUR',?,?,0,0,?)`,
   )
     .bind(
       id(n),
@@ -27,6 +35,7 @@ async function receipt(n: number, o: Seed = {}) {
       o.client ?? null,
       `INV-${n}`,
       `${o.month ?? '2026-10'}-20`,
+      o.due ?? null,
       1000 + n,
       o.net === undefined ? 1000 + n : o.net,
       o.status === 'needs_review' ? '["uncertain_total"]' : '[]',
@@ -262,7 +271,7 @@ test('the lists render checkboxes, the bar and its script; an empty list renders
   }
   await receipt(1, { status: 'needs_review' });
   await receipt(2);
-  await receipt(3, { kind: 'sales', client: 'Example Client Oy' });
+  await receipt(3, { kind: 'sales', client: 'Example Client Oy', due: '2099-01-01' });
   const review = await (await request('/receipts?view=todo')).text();
   expect(review).toContain(`<input type="checkbox" name="id" value="${id(1)}" form="bulk-todo">`);
   expect(review).toContain('<div data-list="receipts-todo" data-total="1" data-bulk-list="bulk-todo">');

@@ -24,8 +24,10 @@ import {
   creditFit,
   eligible,
   eurValue,
+  eurValues,
   monthEurValues,
   openSales,
+  receiptSender,
   BANK_UPTO,
   bankPath,
   bankUpto,
@@ -34,6 +36,7 @@ import {
   type BankRow,
   type BankView,
   type EurValue,
+  type MatchLink,
 } from './banking';
 import { importForm } from './imports';
 import { listAccounts, listTransfers } from './accounts';
@@ -66,13 +69,19 @@ import { aboutBody } from './about';
 import {
   MAX_PACKAGE_FILES,
   options,
+  periodKeyFor,
+  periodLabel,
   planPackage,
+  planPeriod,
   query,
   sendStatus,
   undatedDocuments,
   type PackageOptions,
+  type PeriodKind,
 } from './package';
 import { addForm, overdueInvoices, paymentBox, salesRows, salesStamp, salesStatus } from './invoices';
+import { expectedReceipts } from './expected';
+import { sampleInfo } from './sample';
 import { TREATMENT_LABELS } from './sales';
 import { VAT_TREATMENTS } from './domain';
 import { connection, progress, redirectUri, type Connection } from './onedrive';
@@ -152,11 +161,19 @@ import {
   pickLabels,
   pickMatches,
   receiptName,
+  splitPool,
   whyLikely,
   type Cell,
 } from './match';
 
 type Payment = BankRow;
+type SplitLink = MatchLink & {
+  vendor: string | null;
+  client: string | null;
+  invoice_number: string | null;
+  kind: string;
+  filename: string;
+};
 const INLINE_IMAGES: readonly string[] = ['image/png', 'image/jpeg', 'image/webp'];
 export function previewable(r: Pick<Receipt, 'media_type'>): boolean {
   return INLINE_IMAGES.includes(r.media_type);
@@ -365,8 +382,10 @@ export async function receiptPage(env: Env, r: Receipt, params: Params): Promise
       .bind(r.id)
       .all<{ id: string; filename: string }>()
       .then((q) => q.results),
-    env.DB.prepare('SELECT 1 FROM bank_transactions WHERE receipt_id=? LIMIT 1')
-      .bind(r.id)
+    env.DB.prepare(
+      'SELECT 1 WHERE EXISTS(SELECT 1 FROM bank_transactions WHERE receipt_id=?) OR EXISTS(SELECT 1 FROM match_links WHERE receipt_id=?) LIMIT 1',
+    )
+      .bind(r.id, r.id)
       .first()
       .then((row) => !!row),
     // The original as text when it isn't an image; its number format is echoed in the hints.
@@ -757,6 +776,18 @@ export async function payments(
   // One round for everything. The open invoices, the transfer credits, the
   // receipts still in Review and the month's state are needed only for some
   // months, but loading them every time is cheaper than waiting a second round.
+  const rowsPromise = chosen.then((m) => viewRows(env, m, view, view === 'todo' ? BULK_CAP : undefined));
+  const linksPromise = rowsPromise.then(async (rs) =>
+    rs.some((r) => r.receipt_id)
+      ? (
+          await env.DB.prepare(
+            'SELECT l.*,r.vendor,r.client,r.invoice_number,r.kind,r.filename FROM match_links l JOIN receipts r ON r.id=l.receipt_id WHERE l.transaction_id IN (SELECT value FROM json_each(?))',
+          )
+            .bind(JSON.stringify(rs.map((r) => r.id)))
+            .all<SplitLink>()
+        ).results
+      : [],
+  );
   const [
     selected,
     rows,
@@ -771,9 +802,13 @@ export async function payments(
     droppedRecently,
     importButton,
     state,
+    expensePool,
+    salesPool,
+    linkRows,
+    matchedElsewhere,
   ] = await Promise.all([
     chosen,
-    chosen.then((m) => viewRows(env, m, view, view === 'todo' ? BULK_CAP : undefined)),
+    rowsPromise,
     matchableReceipts(env),
     openSales(env),
     env.DB.prepare('SELECT * FROM vendor_rules')
@@ -801,7 +836,19 @@ export async function payments(
     hasRecentDropped(env),
     importLink(env),
     chosen.then((m) => monthState(env, m)),
+    splitPool(env, 'expense'),
+    splitPool(env, 'sales'),
+    linksPromise,
+    env.DB.prepare(
+      'SELECT receipt_id id FROM match_links UNION SELECT receipt_id FROM bank_transactions WHERE receipt_id IS NOT NULL',
+    )
+      .all<{ id: string }>()
+      .then((r) => new Set(r.results.map((x) => x.id))),
   ]);
+  const linksByTx = new Map<string, SplitLink[]>();
+  for (const l of linkRows) linksByTx.set(l.transaction_id, [...(linksByTx.get(l.transaction_id) ?? []), l]);
+  const splitName = (l: SplitLink) =>
+    l.kind === 'sales' ? (l.client ?? l.invoice_number ?? 'Invoice') : (l.vendor ?? l.filename ?? 'Receipt');
   const invoices = rows.some((t) => t.amount_minor > 0 && !t.receipt_id) ? allInvoices : [];
   const paired = new Map(
     transfers.flatMap(
@@ -883,6 +930,13 @@ export async function payments(
           rest: '',
         };
   };
+  // Who earlier receipts from these sellers arrived from, for asking after missing ones.
+  const missingMerchants = [
+    ...new Set(shown.filter((t) => t.amount_minor < 0 && t.receipt_required && !t.receipt_id).map((t) => t.merchant)),
+  ].slice(0, 50);
+  const senders = new Map(
+    await Promise.all(missingMerchants.map(async (m) => [m, await receiptSender(env, m)] as const)),
+  );
   const items = shown
     .map((t) => {
       const pair = paired.get(t.id);
@@ -903,8 +957,18 @@ export async function payments(
         // One stamp per row: a matched receipt that still needs checking says so in its link.
         const doc = t.amount_minor > 0 ? 'Invoice' : 'Receipt';
         status = `${statusMark('matched')} <a class="tag" href="/receipts/${t.receipt_id}">${counts.reviewing.has(t.receipt_id) ? `Check the ${doc.toLowerCase()}` : doc}</a>`;
+        const also = (linksByTx.get(t.id) ?? []).filter((l) => l.receipt_id !== t.receipt_id);
+        if (also.length)
+          meta = tag(
+            `Also: ${also.map((l) => `${escape(splitName(l))} ${amount(l.amount_minor ?? 0, t.currency)}`).join(', ')}`,
+          );
         extra.push(
           `<form action="/matches" method="post">${fields}<input type="hidden" name="transaction_id" value="${t.id}">${button('unmatch', { attrs: ' name="action" value="unlink"' })}</form>`,
+        );
+        // One more receipt or invoice on this payment, for its stated share of it.
+        const splitList = t.amount_minor > 0 ? 'pick-split-invoices' : 'pick-split-receipts';
+        extra.push(
+          `<form action="/matches" method="post" class="split">${fields}<input type="hidden" name="transaction_id" value="${t.id}"><label class="splitpick"><span class="vh">Another ${doc.toLowerCase()} on this payment</span><input name="receipt_id" list="${splitList}" autocomplete="off" placeholder="Another ${doc.toLowerCase()}"${ariaFor(`match:${t.id}`, 'receipt_id')}></label><label class="splitshare"><span class="vh">Share</span><input name="share" inputmode="decimal" required placeholder="Share"${ariaFor(`match:${t.id}`, 'share')}></label>${button('match')}</form>${matchError(t.id)}`,
         );
       } else if (t.amount_minor >= 0) {
         meta = tag('Money in');
@@ -913,6 +977,12 @@ export async function payments(
           const found = matchControls(t, invoices, 'pick-invoices', 'Invoice', likely);
           controls = `${found.main}${matchError(t.id)}`;
           if (found.rest) extra.push(found.rest);
+          extra.push(
+            `<p class="hint">Or an invoice already matched to another payment</p><form action="/matches" method="post">${fields}<input type="hidden" name="transaction_id" value="${t.id}"><input type="hidden" name="confirm_exception" value="yes"><input name="receipt_id" list="pick-split-invoices" autocomplete="off" placeholder="Invoice already matched" aria-label="Invoice already matched elsewhere">${button('match', { label: 'Match it' })}</form>`,
+          );
+          extra.push(
+            `<p class="hint">Refund against a receipt</p><form action="/matches" method="post">${fields}<input type="hidden" name="transaction_id" value="${t.id}"><input type="hidden" name="confirm_exception" value="yes"><input name="receipt_id" list="pick-split-receipts" autocomplete="off" placeholder="Receipt this refunds" aria-label="Receipt this refunds">${button('match', { label: 'Match it' })}</form>`,
+          );
         }
       } else if (!t.receipt_required) {
         const by = t.exempt_by && t.exempt_by !== 'owner' ? EXEMPT_LABELS[t.exempt_by] : '';
@@ -932,7 +1002,18 @@ export async function payments(
             ? `<p class="small"><a href="/settings?open=senders#mail">Check mail we didn't keep</a></p>`
             : '';
         controls = `<div class="fixrow">${found.main}<form action="/payments/${t.id}" method="post">${fields}${button('exempt', { attrs: ' name="receipt_required" value="0"' })}</form></div>${dropped}${matchError(t.id)}`;
+        // Asking for it: a prefilled email to whoever sent this seller's receipts
+        // before, and a stamp once asked, so it is not asked twice.
+        const askTo = senders.get(t.merchant) ?? '';
+        const mailto = `mailto:${askTo}?subject=${encodeURIComponent(`Receipt for payment on ${day(t.booking_date, false)}`)}&body=${encodeURIComponent(`Hello,\n\nOn ${day(t.booking_date)} we paid ${amount(t.amount_minor, t.currency)} to ${t.merchant}. Please send the receipt for this payment.\n\nThank you.`)}`;
+        if (t.receipt_asked_at) meta = tag(`Asked ${day(t.receipt_asked_at.slice(0, 10), false)}`);
+        extra.push(
+          `<p>${buttonLink('ask', mailto, { label: t.receipt_asked_at ? 'Ask again' : 'Ask for the receipt', tone: 'ghost' })}</p><form action="/payments/${t.id}/ask" method="post">${fields}<label>Email <input name="asked_to" type="email" maxlength="254" value="${escape(askTo || t.receipt_asked_to || '')}" placeholder="seller@example.com" autocomplete="off"></label>${button('asked')}</form>`,
+        );
         if (found.rest) extra.push(found.rest);
+        extra.push(
+          `<p class="hint">Or a receipt already matched to another payment</p><form action="/matches" method="post">${fields}<input type="hidden" name="transaction_id" value="${t.id}"><input type="hidden" name="confirm_exception" value="yes"><input name="receipt_id" list="pick-split-receipts" autocomplete="off" placeholder="Receipt already matched" aria-label="Receipt already matched elsewhere">${button('match', { label: 'Match it' })}</form>`,
+        );
         extra.push('<p><a href="/add">Add a receipt</a></p>');
         const sides = credits.filter(
           (c) => c.account_key !== t.account_key && c.currency === t.currency && c.amount_minor === -t.amount_minor,
@@ -963,7 +1044,14 @@ export async function payments(
     .join('');
   const datalistOptions = (pool: Receipt[]) =>
     [...pickLabels(pool, year).values()].map((label) => `<option value="${escape(label)}"></option>`).join('');
-  const lists = `${items.includes('list="pick-receipts"') ? `<datalist id="pick-receipts">${datalistOptions(receipts)}</datalist>` : ''}${items.includes('list="pick-invoices"') ? `<datalist id="pick-invoices">${datalistOptions(invoices)}</datalist>` : ''}`;
+  const splitOptions = (pool: Receipt[]) =>
+    [...pickLabels(pool, year)]
+      .map(
+        ([rid, label]) =>
+          `<option value="${escape(label)}${matchedElsewhere.has(rid) ? ' · already matched' : ''}"></option>`,
+      )
+      .join('');
+  const lists = `${items.includes('list="pick-receipts"') ? `<datalist id="pick-receipts">${datalistOptions(receipts)}</datalist>` : ''}${items.includes('list="pick-invoices"') ? `<datalist id="pick-invoices">${datalistOptions(invoices)}</datalist>` : ''}${items.includes('list="pick-split-receipts"') ? `<datalist id="pick-split-receipts">${splitOptions(expensePool)}</datalist>` : ''}${items.includes('list="pick-split-invoices"') ? `<datalist id="pick-split-invoices">${splitOptions(salesPool)}</datalist>` : ''}`;
   // What Match all will accept, pair by pair with its reason, before it is pressed.
   const matchAll = bulk.length
     ? `<form action="/matches/bulk" method="post" class="matchall">${fields}<details open><summary>Will match ${plural(bulk.length, 'payment')}</summary><ul>${bulk
@@ -1093,6 +1181,8 @@ export async function home(
     opened,
     suggestions,
     unindexed,
+    expected,
+    sample,
   ] = await Promise.all([
     env.DB.prepare(
       "SELECT (SELECT count(*) FROM receipts) r, (SELECT count(*) FROM imports WHERE status='complete') i, (SELECT count(*) FROM documents) d",
@@ -1115,12 +1205,24 @@ export async function home(
       .all<{ tag: string }>()
       .then((r) => r.results.map((t) => t.tag)),
     unindexedCount(env),
+    opening ? opening.then((a) => expectedReceipts(env, a.month)) : expectedReceipts(env, requested!),
+    sampleInfo(env),
   ]);
   // Rows from before the archive get their words a few at a time, after the page is sent.
   if (unindexed && ctx) ctx.waitUntil(indexOlder(env, 10).catch(() => 0));
   const checklist = setupChecklist(steps);
   if (!ever?.r && !ever?.i && !ever?.d && aq.folder.type === 'all')
-    return page('home', `${checklist ?? ''}${addForm(env, 'expense')}`, 200, env, { head: pageHead('Welcome') });
+    return page(
+      'home',
+      `${checklist ?? ''}${addForm(env, 'expense')}${
+        sample
+          ? ''
+          : `<section class="sample"><h2>Try it first</h2><p>Load a sample month with a few receipts, a statement and payments still to match, sent and done. It is marked Sample everywhere, and removes in one click.</p><form method="post" action="/sample/load">${button('sample')}</form></section>`
+      }`,
+      200,
+      env,
+      { head: pageHead('Welcome') },
+    );
   const selected = requested ?? arrival!.month;
   const unverified = queue.filter((r) => reasonCodes(r.review_reasons_json).includes('sender_unverified')).length;
   const todo = escape(listUrl(RECEIPTS_TODO));
@@ -1168,10 +1270,18 @@ export async function home(
     arrival && arrival.month !== arrival.current
       ? `<p class="lede why"><strong>${escape(short)} ${s.send.last && s.send.changed ? 'changed since you sent it' : "isn't sent yet"}.</strong> ${s.send.last && s.send.changed ? '<a href="#send">See what changed.</a>' : lacks(s, undated)} · <a href="/?month=${arrival.current}">Go to ${escape(monthName(arrival.current, false))}</a></p>`
       : '';
-  const stepsList = `<ol class="steps" aria-label="Close ${escape(monthName(selected))}">${check}${match}${row(3, 'Send', send.status, send.body ? (browsing ? `/?month=${selected}#send` : '#send') : '')}</ol>`;
+  const stepsList = `<ol class="steps" aria-label="Close ${escape(monthName(selected))}">${check}${match}${row(3, 'Send', send.status, send.body ? (browsing ? `/?month=${selected}#send` : '#send') : '')}</ol>${
+    expected.length
+      ? `<p class="small">Expected this month, not here yet: ${expected.map((e) => escape(e.vendor)).join(', ')}.</p>`
+      : ''
+  }`;
   const monthPanel = browsing
     ? `<details class="monthfold"><summary>${escape(monthName(selected))}: <span>${escape(send.status)}</span></summary><div class="body">${stepsList}</div></details>`
-    : `${checklist ?? ''}${why}${alert ? `<p class="alert" role="note">${alert}</p>` : ''}${next ? `<div class="next">${next}</div>` : ''}${stepsList}${send.body ? `<div id="send">${send.body}</div>` : ''}`;
+    : `${checklist ?? ''}${why}${alert ? `<p class="alert" role="note">${alert}</p>` : ''}${next ? `<div class="next">${next}</div>` : ''}${stepsList}${
+        sample
+          ? `<p class="small">Sample data for ${escape(monthName(sample.month, false))} is loaded.</p><form method="post" action="/sample/remove">${button('removeSample')}</form>`
+          : ''
+      }${send.body ? `<div id="send">${send.body}</div>` : ''}`;
   const name = aq.q
     ? `Search: ${aq.q}`
     : aq.month && aq.folder.type === 'all'
@@ -1241,6 +1351,43 @@ function joinAnd(parts: string[]): string {
   return parts.length < 2 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`;
 }
 
+// A quarter or a year as one package: the month plan over its months, with
+// its own sent record. The month switcher above still picks the anchor month.
+async function periodStep(env: Env, selected: string, kind: PeriodKind): Promise<{ status: string; body: string }> {
+  const key = periodKeyFor(kind, selected);
+  const label = periodLabel(kind, selected);
+  const plan = await planPeriod(env, kind, selected, { anyway: true, undated: false, changes: false });
+  const send = plan.send;
+  let total = 0n;
+  for (const eur of await eurValues(
+    env,
+    plan.all.filter((f) => f.receipt.kind !== 'sales').map((f) => f.receipt),
+  ))
+    if (eur.minor !== null) total += BigInt(eur.minor);
+  const switcher = `<nav class="seg" aria-label="Package period"><ul>${(['month', 'quarter', 'year'] as const)
+    .map(
+      (k) =>
+        `<li><a href="/?month=${selected}${k === 'month' ? '' : `&period=${k}`}#send"${k === kind ? ' aria-current="page"' : ''}>${k === 'month' ? 'Month' : k === 'quarter' ? 'Quarter' : 'Year'}</a></li>`,
+    )
+    .join('')}</ul></nav>`;
+  const shown = plan.files.slice(0, 5);
+  const manifest = plan.files.length
+    ? `<details class="package-fold"><summary>In the ZIP</summary><div class="body"><ul class="manifest" aria-label="Files in the package"><li>${escape(plan.folder)}/</li><li>00-index-${key}.csv</li>${plan.files.some((f) => f.receipt.kind === 'sales') ? `<li>00-sales-index-${key}.csv</li>` : ''}${shown.map((f) => `<li>${escape(f.path)}</li>`).join('')}${plan.files.length > shown.length ? `<li class="more">… ${plan.files.length - shown.length} more</li>` : ''}</ul><p class="small">${plural(plan.files.length, 'file')}</p></div></details>`
+    : '';
+  const sentOn = send.last ? day(send.last.sent_at, false) : '';
+  const markSent = send.last
+    ? `<p class="small">Sent ${escape(sentOn)} by ${send.last.method === 'onedrive' ? 'OneDrive' : 'download'}.</p>`
+    : `<div class="sentq"><h3>Did you send it?</h3><form action="/month/sent" method="post">${hidden('month', selected)}${hidden('period', kind)}${hidden('receipts_hash', send.hash)}${button('sent', { label: `Mark ${label} as sent` })}</form></div>`;
+  const body = `<div class="card active send">${switcher}<div class="total"><h2>${escape(label)}</h2><span>EUR ${money(total)}</span></div>${
+    send.last && send.changed ? `<p class="alert" role="note">Changed since you sent it on ${escape(sentOn)}.</p>` : ''
+  }<div class="btns">${
+    plan.files.length
+      ? buttonLink('zip', `/month/package.zip?month=${selected}&period=${kind}&anyway=1`, { attrs: ' download' })
+      : ''
+  }${buttonLink('csv', `/export.csv?month=${selected}&period=${kind}`, { attrs: ' download' })}</div><p class="small">${escape(EXPORT_LINE)}</p>${markSent}${manifest}</div>`;
+  return { status: send.last ? `${STATUS.sent.word} ${escape(sentOn)}` : label, body };
+}
+
 // Step 3: the month package. Its row status, and its panel: open when it is the
 // current step, a closed "Download anyway" fold before that.
 async function sendStep(
@@ -1251,6 +1398,8 @@ async function sendStep(
   params: URLSearchParams,
   undatedDocs: Promise<Receipt[]>,
 ): Promise<{ status: string; body: string }> {
+  const periodKind = params.get('period');
+  if (periodKind === 'quarter' || periodKind === 'year') return periodStep(env, selected, periodKind);
   const settings = config(env);
   const empty = s.docs === 0,
     ready = s.done.review && s.done.match && !empty,
@@ -1314,8 +1463,10 @@ async function sendStep(
       : '';
   const spent = `<div class="total"><h2>Spent</h2><span>EUR ${money(s.total)}</span></div>${s.noEur ? `<p class="small">${plural(s.noEur, 'receipt')} without a euro amount, not counted.</p>` : ''}`;
   const hint = settings.sendHint ? `<p class="small">${escape(settings.sendHint)}</p>` : '';
+  // The same package over the quarter or the year, from the Send step.
+  const periodLinks = `<p class="small">Or the <a href="/?month=${selected}&period=quarter#send">${escape(periodLabel('quarter', selected))} package</a> or the <a href="/?month=${selected}&period=year#send">${escape(periodLabel('year', selected))} package</a>.</p>`;
   const panel = (buttons: string, before = '') =>
-    `<div class="card active send">${spent}${before}<div class="btns">${buttons}${csv}</div>${hint}${line}${didSend}${manifest}${byPart}</div>`;
+    `<div class="card active send">${spent}${before}<div class="btns">${buttons}${csv}</div>${hint}${line}${didSend}${periodLinks}${manifest}${byPart}</div>`;
 
   if (changed) {
     const what = [
@@ -1341,7 +1492,7 @@ async function sendStep(
     const next = shiftMonth(selected, 1);
     return {
       status: `${STATUS.sent.word} ${escape(sentOn)}`,
-      body: `<div class="card">${s.send.last!.method === 'onedrive' ? '<p class="small">Via OneDrive</p>' : ''}<p><a href="/?month=${next}">On to ${escape(monthName(next, false))} ›</a></p><div class="btns">${zip({ anyway: !ready }, 'Download again')}${csv}</div></div>`,
+      body: `<div class="card">${s.send.last!.method === 'onedrive' ? '<p class="small">Via OneDrive</p>' : ''}<p><a href="/?month=${next}">On to ${escape(monthName(next, false))} ›</a></p><div class="btns">${zip({ anyway: !ready }, 'Download again')}${csv}</div>${periodLinks}</div>`,
     };
   }
   if (ready) {
@@ -1365,7 +1516,7 @@ async function sendStep(
   }`;
   return {
     status: 'Not ready',
-    body: `<details class="send"${uploading ? ' open' : ''}><summary>Download anyway</summary><div class="body">${spent}${plan.unchecked ? `<p class="small">Unchecked ones go in check-these/.</p>` : ''}${destination}<div class="btns">${anyway}${csv}</div>${line}${didSend}${manifest}${byPart}</div></details>`,
+    body: `<details class="send"${uploading ? ' open' : ''}><summary>Download anyway</summary><div class="body">${spent}${plan.unchecked ? `<p class="small">Unchecked ones go in check-these/.</p>` : ''}${destination}<div class="btns">${anyway}${csv}</div>${line}${didSend}${periodLinks}${manifest}${byPart}</div></details>`,
   };
 }
 
