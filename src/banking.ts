@@ -46,7 +46,35 @@ export type Transaction = {
   matched_at: string | null;
   // Who decided receipt_required (src/exempt.ts). Absent on rows not yet stored.
   exempt_by?: ExemptBy | null;
+  // When the receipt was asked for, and from whom (src/views.ts Bank).
+  receipt_asked_at?: string | null;
+  receipt_asked_to?: string | null;
 };
+
+// One link between a payment and a receipt (match_links). receipt_id on the
+// payment is the first link; extra links are a payment split across receipts
+// or a receipt paid in parts. amount_minor is signed like the payment.
+export type MatchLink = {
+  id: string;
+  transaction_id: string;
+  receipt_id: string;
+  amount_minor: number | null;
+  match_method: 'automatic' | 'manual' | null;
+  matched_at: string | null;
+};
+export const linkId = (transactionId: string, receiptId: string) => `${transactionId}:${receiptId}`;
+export function matchLinkInsert(
+  env: Env,
+  transactionId: string,
+  receiptId: string,
+  amountMinor: number | null,
+  method: 'automatic' | 'manual',
+  at: string,
+): D1PreparedStatement {
+  return env.DB.prepare(
+    'INSERT OR IGNORE INTO match_links(id,transaction_id,receipt_id,amount_minor,match_method,matched_at) VALUES (?,?,?,?,?,?)',
+  ).bind(linkId(transactionId, receiptId), transactionId, receiptId, amountMinor, method, at);
+}
 export type ParsedImport = {
   headers: string[];
   mapping: Record<string, string>;
@@ -518,10 +546,10 @@ export async function reconcile(env: Env): Promise<Reconciled> {
   for (let pass = 0; pass < 3; pass++) {
     const [open, done, transactions, rules, rejections, fingerprint] = await env.DB.batch([
       env.DB.prepare(
-        `${ACTIVE_EXPENSES} AND id NOT IN (SELECT receipt_id FROM bank_transactions WHERE receipt_id IS NOT NULL) ORDER BY id`,
+        `${ACTIVE_EXPENSES} AND id NOT IN (SELECT receipt_id FROM bank_transactions WHERE receipt_id IS NOT NULL) AND id NOT IN (SELECT receipt_id FROM match_links) ORDER BY id`,
       ),
       env.DB.prepare(
-        `${ACTIVE_EXPENSES} AND id IN (SELECT receipt_id FROM bank_transactions WHERE receipt_id IS NOT NULL)`,
+        `${ACTIVE_EXPENSES} AND (id IN (SELECT receipt_id FROM bank_transactions WHERE receipt_id IS NOT NULL) OR id IN (SELECT receipt_id FROM match_links))`,
       ),
       env.DB.prepare(OPEN_OUT + ' ORDER BY t.id'),
       env.DB.prepare('SELECT * FROM vendor_rules ORDER BY id'),
@@ -558,6 +586,21 @@ export async function reconcile(env: Env): Promise<Reconciled> {
         if (result.meta.changes === 1) matched++;
         else stale = true;
       }
+    // Their links in one statement, conditional on each update having landed,
+    // so a stale pass links nothing and the round trips stay as they were.
+    if (plan.pairs.length)
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO match_links(id,transaction_id,receipt_id,amount_minor,match_method,matched_at)
+         SELECT json_extract(v.value,'$.0')||':'||json_extract(v.value,'$.1'),json_extract(v.value,'$.0'),json_extract(v.value,'$.1'),json_extract(v.value,'$.2'),'automatic',?
+         FROM json_each(?) v WHERE EXISTS(SELECT 1 FROM bank_transactions WHERE id=json_extract(v.value,'$.0') AND receipt_id=json_extract(v.value,'$.1'))`,
+      )
+        .bind(
+          at,
+          JSON.stringify(
+            plan.pairs.map(({ receipt, transaction }) => [transaction.id, receipt.id, transaction.amount_minor]),
+          ),
+        )
+        .run();
     if (!stale) break;
   }
   const exempted = await exemptByRules(env, settings.sellerNames);
@@ -698,7 +741,7 @@ export function creditFit(r: Receipt, t: Transaction, tuning: Tuning = DEFAULT_T
   if (amount || converted || reference) return 'suggested';
   return null;
 }
-const matchableSales = `SELECT * FROM receipts WHERE kind='sales' AND (${readySql()} OR (status='needs_review' AND review_reasons_json='["missing_eur"]')) AND duplicate_of IS NULL AND discarded_at IS NULL AND id NOT IN (SELECT receipt_id FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE receipt_id IS NOT NULL AND i.status='complete')`;
+const matchableSales = `SELECT * FROM receipts WHERE kind='sales' AND (${readySql()} OR (status='needs_review' AND review_reasons_json='["missing_eur"]')) AND duplicate_of IS NULL AND discarded_at IS NULL AND id NOT IN (SELECT receipt_id FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE receipt_id IS NOT NULL AND i.status='complete') AND id NOT IN (SELECT receipt_id FROM match_links)`;
 export const unmatchedCredits =
   "SELECT t.* FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE i.status='complete' AND t.receipt_id IS NULL AND t.amount_minor>0 AND t.receipt_required=1 AND NOT EXISTS (SELECT 1 FROM internal_transfers p WHERE p.credit_id=t.id OR p.debit_id=t.id)";
 export async function openSales(env: Env): Promise<Receipt[]> {
@@ -722,20 +765,21 @@ export async function reconcileSales(env: Env): Promise<void> {
   }
   for (const { r, t } of pairs) {
     if (byInvoice.get(r.id) !== 1 || byCredit.get(t.id) !== 1) continue;
-    try {
-      await env.DB.prepare(
+    const at = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare(
         `UPDATE bank_transactions SET receipt_id=?,match_method='automatic',matched_at=? WHERE id=? AND receipt_id IS NULL AND receipt_required=1 AND amount_minor>0 AND EXISTS(SELECT 1 FROM receipts WHERE id=? AND kind='sales' AND revision=? AND duplicate_of IS NULL AND discarded_at IS NULL)`,
-      )
-        .bind(r.id, new Date().toISOString(), t.id, r.id, r.revision)
-        .run();
-    } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes('UNIQUE constraint')) throw error;
-    }
+      ).bind(r.id, at, t.id, r.id, r.revision),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO match_links(id,transaction_id,receipt_id,amount_minor,match_method,matched_at)
+         SELECT ?,?,?,?,'automatic',? WHERE EXISTS(SELECT 1 FROM bank_transactions WHERE id=? AND receipt_id=?)`,
+      ).bind(linkId(t.id, r.id), t.id, r.id, t.amount_minor, at, t.id, r.id),
+    ]);
   }
 }
 export async function clearBankReview(env: Env): Promise<void> {
   await env.DB.prepare(
-    `UPDATE receipts SET status='ready',review_reasons_json='[]' WHERE status='needs_review' AND review_reasons_json='["missing_eur"]' AND EXISTS(SELECT 1 FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE t.receipt_id=receipts.id AND t.currency='EUR' AND i.status='complete')`,
+    `UPDATE receipts SET status='ready',review_reasons_json='[]' WHERE status='needs_review' AND review_reasons_json='["missing_eur"]' AND (EXISTS(SELECT 1 FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE t.receipt_id=receipts.id AND t.currency='EUR' AND i.status='complete') OR EXISTS(SELECT 1 FROM match_links l JOIN bank_transactions t ON t.id=l.transaction_id JOIN imports i ON i.id=t.import_id WHERE l.receipt_id=receipts.id AND t.currency='EUR' AND i.status='complete'))`,
   ).run();
 }
 export async function cacheFx(env: Env, receipt: Receipt): Promise<void> {
@@ -810,9 +854,9 @@ export async function cacheFx(env: Env, receipt: Receipt): Promise<void> {
   }
   const value = cached ? convertEur(receipt.total_minor, receipt.currency, cached.eur_per_unit) : null;
   const bank = await env.DB.prepare(
-    "SELECT t.id FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE t.receipt_id=? AND t.currency='EUR' AND i.status='complete'",
+    "SELECT t.id FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE (t.receipt_id=? OR EXISTS(SELECT 1 FROM match_links l WHERE l.transaction_id=t.id AND l.receipt_id=?)) AND t.currency='EUR' AND i.status='complete'",
   )
-    .bind(receipt.id)
+    .bind(receipt.id, receipt.id)
     .first();
   const reasons: string[] = JSON.parse(receipt.review_reasons_json);
   const remaining = reasons.filter((reason) => reason !== 'missing_eur');
@@ -845,8 +889,10 @@ export async function eurValue(env: Env, row: Receipt): Promise<EurValue> {
 }
 type Matched = Transaction & { account_name: string };
 type RateDate = { currency: string; requested_date: string; rate_date: string };
-const MATCHED =
-  "SELECT t.*,a.label AS account_name FROM bank_transactions t JOIN imports i ON i.id=t.import_id JOIN accounts a ON a.id=t.account_key WHERE i.status='complete' AND t.receipt_id IN ";
+// The payments matched to a set of receipts, first link or split link alike;
+// the set's SQL goes in twice, so its binds go in twice too.
+const matchedSql = (set: string) =>
+  `SELECT t.*,a.label AS account_name FROM bank_transactions t JOIN imports i ON i.id=t.import_id JOIN accounts a ON a.id=t.account_key WHERE i.status='complete' AND (t.receipt_id IN ${set} OR EXISTS(SELECT 1 FROM match_links l WHERE l.transaction_id=t.id AND l.receipt_id IN ${set}))`;
 // From the matched payments and ECB rate dates some rows need, to those rows' EUR values.
 function valuer(banks: readonly Matched[], rates: readonly RateDate[]): (rows: readonly Receipt[]) => EurValue[] {
   const bankOf = new Map<string, Matched>();
@@ -858,11 +904,26 @@ function valuer(banks: readonly Matched[], rates: readonly RateDate[]): (rows: r
 }
 // The EUR value of many rows in one round trip: the matched payments and the
 // ECB rate dates are each one query over a JSON list, however many rows.
+// Where an earlier receipt from this seller arrived from, for asking after
+// a missing one: the sender of the newest emailed receipt whose vendor reads
+// as this merchant. Empty when no such mail is on file.
+export async function receiptSender(env: Env, merchant: string): Promise<string> {
+  const row = await env.DB.prepare(
+    `SELECT m.sender FROM receipts r JOIN inbound_mail m ON m.email_key=r.email_key
+     WHERE r.email_key IS NOT NULL AND m.sender LIKE '%@%' AND (lower(r.vendor)=lower(?) OR (length(r.vendor)>=4 AND lower(?) LIKE '%'||lower(r.vendor)||'%'))
+     ORDER BY r.received_at DESC LIMIT 1`,
+  )
+    .bind(merchant, merchant)
+    .first<string>('sender');
+  return row && row.includes('@') ? row : '';
+}
+
 export async function eurValues(env: Env, rows: readonly Receipt[]): Promise<EurValue[]> {
   if (!rows.length) return [];
   const rated = rows.filter((r) => r.currency !== 'EUR' && r.currency !== null);
   const [banks, rates] = await env.DB.batch([
-    env.DB.prepare(MATCHED + '(SELECT value FROM json_each(?))').bind(
+    env.DB.prepare(matchedSql('(SELECT value FROM json_each(?))')).bind(
+      JSON.stringify([...new Set(rows.map((r) => r.id))]),
       JSON.stringify([...new Set(rows.map((r) => r.id))]),
     ),
     env.DB.prepare(
@@ -875,7 +936,7 @@ export async function eurValues(env: Env, rows: readonly Receipt[]): Promise<Eur
 // loads alongside the rows instead of after them.
 export async function monthEurValues(env: Env, month: string): Promise<(rows: readonly Receipt[]) => EurValue[]> {
   const [banks, rates] = await env.DB.batch([
-    env.DB.prepare(MATCHED + '(SELECT id FROM receipts WHERE substr(issue_date,1,7)=?)').bind(month),
+    env.DB.prepare(matchedSql('(SELECT id FROM receipts WHERE substr(issue_date,1,7)=?)')).bind(month, month),
     env.DB.prepare(
       'SELECT DISTINCT f.currency,f.requested_date,f.rate_date FROM fx_rates f JOIN receipts r ON f.currency=r.currency AND f.requested_date=r.fx_requested_date WHERE substr(r.issue_date,1,7)=?',
     ).bind(month),

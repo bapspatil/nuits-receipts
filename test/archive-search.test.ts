@@ -1,6 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { expect, test } from 'vitest';
-import { parseQuery, searchText } from '../src/search';
+import { filterChips, parseQuery, searchText, serializeSearch } from '../src/search';
+import { importBankCsv, parsePreset } from '../src/banking';
 import { indexOlder, unindexedCount } from '../src/receipts';
 import { request, uploadPdf, idFrom } from './helpers';
 
@@ -60,4 +61,76 @@ test('pages may start the viewer worker from this origin, and still frame nothin
   const csp = (await request('/help')).headers.get('Content-Security-Policy')!;
   expect(csp).toContain("worker-src 'self'");
   expect(csp).not.toContain('frame-src');
+});
+
+test('a query reads is: statuses, and the filters hand back as a query without them', () => {
+  expect(parseQuery('is:unpaid invoices')).toMatchObject({ statuses: ['unpaid'], words: ['invoices'] });
+  expect(parseQuery('is:missing').statuses).toEqual(['missing']);
+  expect(parseQuery('is:whatever').words).toEqual(['is:whatever']);
+  const parsed = parseQuery('kind:receipt tag:tax is:unmatched 10.00-20.00 march 2026 coffee');
+  expect(parseQuery(serializeSearch(parsed))).toMatchObject({
+    words: ['coffee'],
+    kinds: ['expense'],
+    tags: ['tax'],
+    statuses: ['unmatched'],
+    amount: { min: 1000, max: 2000 },
+    month: '2026-03',
+  });
+  const chips = filterChips(parsed);
+  expect(chips.map((c) => c.label)).toEqual(['Receipts', '#tax', 'No payment matched', '10.00 to 20.00', '2026-03']);
+  const withoutKind = chips[0]!;
+  expect(withoutKind.rest.kinds).toEqual([]);
+  expect(serializeSearch(withoutKind.rest)).not.toContain('kind:');
+  expect(parseQuery(serializeSearch(chips[2]!.rest)).statuses).toEqual([]);
+});
+
+test('is:unmatched finds the receipt with no payment, and its match takes it off the list', async () => {
+  const id = idFrom(await uploadPdf());
+  const home = async (q: string) => (await request(`/?${new URLSearchParams({ q })}`)).text();
+  expect(await home('is:unmatched')).toContain(`#row-${id}`);
+  expect(await home('is:matched')).toContain('Nothing matches');
+  const csv = 'Transaction ID;Date;Amount;Currency;Payee\na;2026-09-05;-125,50;EUR;Sample Cloud Lantern Oy\n';
+  await importBankCsv(env, {
+    bytes: new TextEncoder().encode(csv),
+    parsed: parsePreset(csv, 'race', 'EUR'),
+    collision: '',
+  });
+  const tx = await env.DB.prepare('SELECT id FROM bank_transactions').first<string>('id');
+  // One exact payment matches itself on import; taking it off by hand puts the receipt back.
+  expect(await home('is:matched')).toContain(`#row-${id}`);
+  const unlinked = await request('/matches', {
+    method: 'POST',
+    body: new URLSearchParams({ transaction_id: tx!, action: 'unlink' }),
+  });
+  expect(unlinked.status).toBe(303);
+  expect(await home('is:unmatched')).toContain(`#row-${id}`);
+  const form = new URLSearchParams({ transaction_id: tx!, receipt_id: id, action: 'link' });
+  const linked = await request('/matches', { method: 'POST', body: form });
+  expect(linked.status).toBe(303);
+  expect(await home('is:matched')).toContain(`#row-${id}`);
+  expect(await home('is:unmatched')).toContain('Nothing matches');
+});
+
+test('is:unpaid finds the sent invoice nobody has paid', async () => {
+  const { pdfBytes } = await import('./helpers');
+  const form = new FormData();
+  form.set('kind', 'sales');
+  form.set('file', new File([pdfBytes()], 'sample.pdf', { type: 'application/pdf' }));
+  await request('/upload', { method: 'POST', body: form });
+  const home = async (q: string) => (await request(`/?${new URLSearchParams({ q })}`)).text();
+  expect(await home('is:unpaid')).not.toContain('Nothing matches');
+  expect(await home('is:paid')).toContain('Nothing matches');
+});
+
+test('the filters under the field are chips that remove one filter at a time', async () => {
+  await uploadPdf();
+  const html = await (await request(`/?${new URLSearchParams({ q: 'kind:receipt is:unmatched lantern' })}`)).text();
+  expect(html).toContain('class="qchips"');
+  expect(html).toContain('aria-label="Remove filter Receipts"');
+  expect(html).toContain('aria-label="Remove filter No payment matched"');
+  // Removing Receipts leaves the words and the status behind.
+  expect(html).toContain('q=lantern+is%3Aunmatched');
+  const plain = await (await request('/')).text();
+  expect(plain).toContain('qhint');
+  expect(plain).toContain('kind:receipt');
 });

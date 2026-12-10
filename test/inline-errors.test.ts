@@ -51,7 +51,9 @@ test('a row with an exact pair has no exception field, and typing a label in the
   const row = page.match(/<li class="row"[^>]*>[\s\S]*?<\/li>(?=<li class="row"|<\/ul>)/)![0];
   expect(row).toContain('No receipt fits.');
   expect(row).toContain('<input name="receipt_id" list="pick-receipts"');
-  expect(row).not.toContain('name="confirm_exception"');
+  expect(row.match(/<form action="\/matches" method="post" class="pmatch">[\s\S]*?<\/form>/)?.[0]).not.toContain(
+    'name="confirm_exception"',
+  );
   expect(row).not.toContain('Receipt ID');
   const label = page.match(/<datalist id="pick-receipts"><option value="([^"]+)">/)![1]!;
   expect(label).toMatch(/^Sample Cloud Lantern Oy, 4 Sep, EUR 125\.50$/);

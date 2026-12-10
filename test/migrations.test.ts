@@ -10,6 +10,8 @@ async function legacyDatabase() {
       'PRAGMA defer_foreign_keys = ON',
       ...[
         'internal_transfers',
+        'match_links',
+        'period_sends',
         'bank_transactions',
         'imports',
         'receipts',
@@ -25,6 +27,33 @@ async function legacyDatabase() {
   await applyD1Migrations(
     env.DB,
     env.TEST_UPGRADE_MIGRATIONS.filter((migration) => migration.name < upgradeName),
+  );
+  // The tables the drops above removed (0013) come back empty, as the tables
+  // the drops never named do: the shared cleanup deletes from them by name.
+  await env.DB.batch(
+    [
+      `CREATE TABLE IF NOT EXISTS match_links (
+        id TEXT PRIMARY KEY,
+        transaction_id TEXT NOT NULL REFERENCES bank_transactions(id),
+        receipt_id TEXT NOT NULL REFERENCES receipts(id),
+        amount_minor INTEGER,
+        match_method TEXT CHECK (match_method IN ('automatic','manual')),
+        matched_at TEXT
+      )`,
+      'CREATE INDEX IF NOT EXISTS match_links_transaction ON match_links(transaction_id)',
+      'CREATE INDEX IF NOT EXISTS match_links_receipt ON match_links(receipt_id)',
+      `CREATE TABLE IF NOT EXISTS period_sends (
+        period_key TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('quarter','year')),
+        sent_at TEXT NOT NULL,
+        method TEXT NOT NULL CHECK (method IN ('download','onedrive')),
+        file_count INTEGER NOT NULL,
+        total_minor INTEGER NOT NULL,
+        receipts_hash TEXT NOT NULL,
+        receipts_json TEXT NOT NULL CHECK (json_valid(receipts_json)),
+        PRIMARY KEY (period_key, sent_at)
+      )`,
+    ].map((sql) => env.DB.prepare(sql)),
   );
 }
 

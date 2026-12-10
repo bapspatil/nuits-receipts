@@ -11,13 +11,14 @@
 // still the action's, so no form drawn after the action can save over it.
 import type { Env } from './env';
 import { emptyFacts, emptySales, requireInput, type Receipt, type Rule } from './domain';
-import type { Transaction } from './banking';
+import type { MatchLink, Transaction } from './banking';
 
 type Setting = { key: string; value_json: string; updated_at: string; updated_by: string };
 type Imported = { id: string; status: string };
 type Rows = {
   receipts: Receipt;
   bank_transactions: Transaction;
+  match_links: MatchLink;
   vendor_rules: Rule;
   settings: Setting;
   imports: Imported;
@@ -40,13 +41,16 @@ type Change = {
 }[Table];
 
 // A bank row goes back to its receipt only while both are free: the receipt
-// still exists, is not discarded and no other row took it (receipt_id is UNIQUE).
+// still exists, is not discarded and no other row holds it as its first link.
+// FIRST below drops the link snapshots of rows this guard will skip, so a
+// skipped relink leaves no stray link behind.
 const RELINK = `(json_extract(l.before_json,'$.receipt_id') IS NULL OR (EXISTS(SELECT 1 FROM receipts r WHERE r.id=json_extract(l.before_json,'$.receipt_id') AND r.discarded_at IS NULL) AND NOT EXISTS(SELECT 1 FROM bank_transactions o WHERE o.receipt_id=json_extract(l.before_json,'$.receipt_id'))))`;
 // pk: the row's key, id unless named. absent: a row the action may create, so the snapshot keeps
 // one it did not find as 'null' and Undo deletes it again.
 const TABLES: Record<Table, { pk?: string; intKey?: true; guard?: string; absent?: true }> = {
   receipts: {},
   bank_transactions: { guard: RELINK },
+  match_links: {},
   vendor_rules: { intKey: true },
   settings: { pk: 'key', absent: true },
   imports: {},
@@ -83,20 +87,29 @@ const APPROVED = [
   'revision',
 ] as const satisfies readonly Column<'receipts'>[];
 const linked: Change = { tbl: 'bank_transactions', by: 'receipt_id', cols: LINK };
+// Every link of a receipt or a payment, so an action that clears a match
+// clears its links in the same batch and Undo brings both back. Links the
+// action creates are logged by the writer (src/match.ts) and taken off by
+// FIRST below; links it deletes come back through deletes.
+const LINK_COLS = ['id', 'transaction_id', 'receipt_id', 'amount_minor', 'match_method', 'matched_at'] as const;
+const receiptLinks: Change = { tbl: 'match_links', by: 'receipt_id', cols: LINK_COLS, deletes: true };
+const paymentLinks: Change = { tbl: 'match_links', by: 'transaction_id', cols: LINK_COLS, deletes: true };
 // SET_REQUIRED_SQL also drops a match on the rows it marks.
 const required: Change = { tbl: 'bank_transactions', by: 'id', cols: ['receipt_required', 'exempt_by', ...LINK] };
 
 // The first change of each action is the one Undo counts.
 const CHANGES = {
-  approve: [{ tbl: 'receipts', by: 'id', cols: APPROVED, watch: ['revision'] }, linked],
+  approve: [{ tbl: 'receipts', by: 'id', cols: APPROVED, watch: ['revision'] }, linked, receiptLinks],
   discard: [
     { tbl: 'receipts', by: 'id', cols: ['discarded_at', 'discard_reason', 'revision'], watch: ['revision'] },
     linked,
+    receiptLinks,
   ],
-  exempt: [required],
-  require: [required],
-  match: [{ tbl: 'bank_transactions', by: 'id', cols: LINK }],
-  unmatch: [{ tbl: 'bank_transactions', by: 'id', cols: LINK }],
+  exempt: [required, paymentLinks],
+  require: [required, paymentLinks],
+  match: [{ tbl: 'bank_transactions', by: 'id', cols: LINK }, paymentLinks],
+  unmatch: [{ tbl: 'bank_transactions', by: 'id', cols: LINK }, paymentLinks],
+  ask: [{ tbl: 'bank_transactions', by: 'id', cols: ['receipt_asked_at', 'receipt_asked_to'] }],
   paid: [{ tbl: 'receipts', by: 'id', cols: ['paid_outside_on', 'paid_outside_note'] }],
   deleteRule: [{ tbl: 'vendor_rules', by: 'id', cols: RULE_COLUMNS, deletes: true }],
   // A Settings save that takes a sender or a part away; ids are the setting keys it writes.
@@ -209,9 +222,25 @@ function restoreSetting(env: Env, at: UndoAt, op: UndoOp, scope: string, who: st
 // Approval runs the matcher after its batch, which may pair the receipt with a payment. That match
 // rests on the approved facts, so undoing the approval takes it off first: an automatic match made
 // after the action, on a receipt Undo is about to put back. A match the approval dropped can then
-// go back on.
-const FIRST: Partial<Record<UndoOp, string>> = {
-  approve: `UPDATE bank_transactions SET receipt_id=NULL,match_method=NULL,matched_at=NULL WHERE match_method='automatic' AND matched_at>?1 AND receipt_id IN (SELECT l.row_id FROM undo_log l JOIN receipts r ON r.id=l.row_id WHERE l.at=?1 AND l.op=?2 AND l.tbl='receipts' AND r.revision IS json_extract(l.after_json,'$.revision'))`,
+// go back on. Matching logs each link it creates (before 'null'), so undoing a match takes exactly
+// those links off first, whichever column the payment's first link sits in.
+// The link snapshots of payments whose first link Undo will not put back
+// (another payment holds that receipt now): forgetting them here stops the
+// deletes-restore below from recreating a link the guard just refused.
+const SKIP_LINKS = `DELETE FROM undo_log WHERE at=?1 AND op=?2 AND tbl='match_links' AND EXISTS(SELECT 1 FROM bank_transactions o WHERE o.receipt_id=json_extract(undo_log.before_json,'$.receipt_id') AND o.id<>json_extract(undo_log.before_json,'$.transaction_id'))`;
+const FIRST: Partial<Record<UndoOp, readonly string[]>> = {
+  approve: [
+    `UPDATE bank_transactions SET receipt_id=NULL,match_method=NULL,matched_at=NULL WHERE match_method='automatic' AND matched_at>?1 AND receipt_id IN (SELECT l.row_id FROM undo_log l JOIN receipts r ON r.id=l.row_id WHERE l.at=?1 AND l.op=?2 AND l.tbl='receipts' AND r.revision IS json_extract(l.after_json,'$.revision'))`,
+    `DELETE FROM match_links WHERE match_method='automatic' AND matched_at>?1 AND receipt_id IN (SELECT l.row_id FROM undo_log l JOIN receipts r ON r.id=l.row_id WHERE l.at=?1 AND l.op=?2 AND l.tbl='receipts' AND r.revision IS json_extract(l.after_json,'$.revision'))`,
+    SKIP_LINKS,
+  ],
+  match: [
+    `DELETE FROM match_links WHERE id IN (SELECT l.row_id FROM undo_log l WHERE l.at=?1 AND l.op=?2 AND l.tbl='match_links' AND l.before_json='null')`,
+  ],
+  unmatch: [SKIP_LINKS],
+  discard: [SKIP_LINKS],
+  exempt: [SKIP_LINKS],
+  require: [SKIP_LINKS],
 };
 
 // Puts back every row the action changed that nothing has changed since, in
@@ -226,7 +255,7 @@ export async function undo(
   who = 'owner',
 ): Promise<{ ids: string[]; refused?: number }> {
   if (op === 'import') return undoImport(env, at);
-  const first = FIRST[op] ? [env.DB.prepare(FIRST[op]).bind(at, op)] : [];
+  const first = (FIRST[op] ?? []).map((sql) => env.DB.prepare(sql).bind(at, op));
   const results = await env.DB.batch([
     ...first,
     ...CHANGES[op].flatMap((c) => restore(env, at, op, c, who)),
@@ -263,11 +292,12 @@ async function undoImport(env: Env, at: UndoAt): Promise<{ ids: string[]; refuse
       `DELETE FROM internal_transfers WHERE (debit_id IN ${ROWS} OR credit_id IN ${ROWS}) AND NOT ${DECIDED}`,
     ).bind(id),
     env.DB.prepare(`DELETE FROM match_rejections WHERE transaction_id IN ${ROWS} AND NOT ${DECIDED}`).bind(id),
+    env.DB.prepare(`DELETE FROM match_links WHERE transaction_id IN ${ROWS} AND NOT ${DECIDED}`).bind(id),
     env.DB.prepare(`DELETE FROM bank_transactions WHERE import_id=?1 AND NOT ${DECIDED} RETURNING id`).bind(id),
     env.DB.prepare(
       'DELETE FROM imports WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM bank_transactions WHERE import_id=?1)',
     ).bind(id),
     env.DB.prepare('DELETE FROM undo_log WHERE at=? AND op=?').bind(at, 'import'),
   ]);
-  return { ids: ((results[2]?.results ?? []) as { id: string }[]).map((r) => r.id) };
+  return { ids: ((results[3]?.results ?? []) as { id: string }[]).map((r) => r.id) };
 }

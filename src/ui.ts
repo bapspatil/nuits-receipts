@@ -7,7 +7,7 @@ import type { Env } from './env';
 import { config } from './config';
 import { version } from '../package.json';
 import { TOKENS_CSS } from './tokens';
-import { THEME_COLOR, shortName } from './pwa';
+import { THEME_COLOR, THEME_COLOR_DARK, shortName } from './pwa';
 import { feedback } from './events';
 import { isReady, needsReview } from './flags';
 import { LIST_DEFS, RECEIPTS_TODO, type View } from './worklist';
@@ -355,6 +355,7 @@ html:has(.sbar){scroll-padding-bottom:calc(7rem + var(--space-4))}
 .rx details{margin:var(--space-2) 0 0}.rx form{margin:0}.rx>.none{margin:var(--space-1) 0 0}
 .fixrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4);margin:var(--space-1) 0 0}.fixrow .none{margin:0;flex-basis:100%}
 .pmatch{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4)}.pmatch select,.pmatch input[list]{flex:1 1 14rem;min-width:0}
+.split{display:flex;flex-wrap:wrap;align-items:end;gap:var(--space-2) var(--space-3)}.split input{min-width:0}.split .splitpick{flex:1 1 12rem}.split .splitshare{flex:0 1 7rem}.split .splitshare input{width:100%}
 .likely{display:grid;gap:var(--space-2);margin:var(--space-2) 0 0;padding:var(--space-3) var(--space-4);border:1px dashed var(--border-strong);border-radius:var(--radius-sm);background:var(--surface-page)}.likely__head{margin:0}.likely__why{margin:0;font-size:var(--text-sm);color:var(--text-muted)}.likely .btn{justify-self:start}.fixrow>.likely,.fixrow>.pmatch,.fixrow>details[open]{flex:1 1 100%;margin:0}.fixrow>details{flex:0 0 auto;margin:0;border:0;background:none}.fixrow>details>summary{display:inline-flex;align-items:center;padding:0 var(--space-2);color:var(--accent);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:.2em}.fixrow>details[open]>summary{margin-bottom:var(--space-2)}
 .cmp{width:100%;border-collapse:collapse;font-size:var(--text-sm)}.cmp th,.cmp td{text-align:left;padding:var(--space-2) var(--space-3) var(--space-2) 0;border-bottom:1px solid var(--border);vertical-align:baseline;font-weight:400;background:none}.cmp thead th{font-size:var(--text-xs);font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--text-muted)}.cmp tbody th{font-weight:500;color:var(--text-muted);width:5rem;text-transform:none;letter-spacing:0;font-size:var(--text-sm)}.cmp tbody tr:last-child th,.cmp tbody tr:last-child td{border-bottom:0}.cmp .diff{font-weight:700}.cmp .same{color:var(--success);font-weight:600}
 .matchall{margin:0 0 var(--space-4);padding:var(--space-3) var(--space-4);border:1px solid var(--border);border-radius:var(--radius-lg);background:var(--surface-raised)}.matchall summary{font-weight:600}.matchall ul{list-style:none;margin:var(--space-2) 0;padding:0}.matchall li{padding:var(--space-2) 0;border-bottom:1px solid var(--border);font-size:var(--text-sm)}.matchall li:last-child{border-bottom:0}.matchall li span{display:block;color:var(--text-muted)}
@@ -436,6 +437,11 @@ ol.how{margin:var(--space-1) 0 var(--space-4);padding-left:var(--space-5)}ol.how
 .drop{display:grid;place-items:center;gap:var(--space-2);text-align:center;border:1px dashed var(--border-strong);border-radius:var(--radius-lg);background:var(--surface-raised);padding:var(--space-6) var(--space-4);margin:0 0 var(--space-4)}
 .drop.over{border-color:var(--accent);background:var(--surface-accent-quiet)}
 .drop input[type=file]{max-width:420px}
+.cambtn{position:relative;overflow:hidden}
+.cambtn input[type=file]{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.cambtn input[type=file]:focus-visible{outline:none}
+.cambtn:has(input:focus-visible){outline:2px solid var(--focus-ring);outline-offset:2px}
+.combine{display:flex;align-items:center;gap:var(--space-2);min-height:44px;font-weight:600}
 .queue{list-style:none;margin:0 0 var(--space-4);padding:0;display:grid;gap:var(--space-2)}
 .queue li{display:flex;justify-content:space-between;gap:var(--space-3);background:var(--surface-raised);border:1px solid var(--border);border-radius:var(--radius-md);padding:var(--space-2) var(--space-3);font-weight:600}
 .queue li .st{font-weight:400;color:var(--text-muted)}.queue li.bad{border-left:3px solid var(--danger)}.queue li.bad .st{color:var(--danger)}
@@ -493,7 +499,7 @@ nav.tabs svg{width:24px;height:24px}
 nav.tabs .tabadd .ti{align-items:center;justify-content:center;width:48px;height:32px;margin:calc(var(--space-1) * -1) 0;border-radius:16px;background:var(--accent);color:var(--text-on-accent)}nav.tabs .tabadd{color:var(--text)}
 nav.tabs .count{position:absolute;z-index:1;top:-5px;left:15px;min-width:20px;padding:0 var(--space-1);line-height:1.3;box-shadow:0 0 0 2px var(--surface-raised)}
 body.p-reviewItem nav.tabs{display:none}
-body:has(input:not([type=checkbox],[type=radio],[type=file],[type=submit],[type=button]):focus,select:focus,textarea:focus) :is(nav.tabs,.sbar){display:none}
+body:has(input:not([type=checkbox],[type=radio],[type=file],[type=submit],[type=button]):focus,select:focus,textarea:focus) nav.tabs{display:none}
 }
 @media (max-width:879px) and (hover:hover){nav.tabs a:hover{color:var(--text)}}
 .tools{display:flex;align-items:center;gap:var(--space-2) var(--space-4);flex-wrap:wrap;margin:0 0 var(--space-3)}.tools form{margin:0}
@@ -734,7 +740,7 @@ export async function page(
   const event = said ? `${said.text.replace(/\.$/, '')} · ` : '';
   const head = options.head ?? pageHead(escape(heading));
   const counts = await navCounts(env);
-  const markup = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">${options.refresh ? `<meta http-equiv="refresh" content="${options.refresh}">` : ''}<title>${escape(event + heading)} · ${escape(appName)}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials"><meta name="theme-color" content="${THEME_COLOR}"><meta name="apple-mobile-web-app-title" content="${escape(shortName(appName))}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><link rel="stylesheet" href="${APP_CSS_PATH}">${options.inlineShared ? `<style>${APP_CSS.replaceAll('url("fonts/', `url("${basePath}/assets/fonts/`).replaceAll('url("grain.svg")', `url("${basePath}/assets/grain.svg")`)}</style>` : ''}${options.style ? `<style>${options.style}</style>` : ''}</head><body class="p-${view}"><div class="grain"></div><a class="skip" href="#main">Skip to content</a><header class="top"><div class="bar"><a class="brand" href="/">${escape(appName)}</a>${nav(entry.nav, counts, addHref(view))}${signOut}</div></header>${tabs(entry.nav, counts, addHref(view))}<main id="main" tabindex="-1">${head}${failureSummary()}${feedbackBanner()}${body}${body.includes(' data-bulk-list=') ? BULK_SCRIPT : ''}${view === 'reviewItem' || view === 'receipt' ? KEYBOARD_SCRIPT : ''}${KEYS_SCRIPT}</main><footer class="foot"><p class="notice">${escape(FOOTER_NOTICE)}</p><p>${release} · <a href="/help">Help</a></p></footer>${keysSheet()}${findSheet()}SPRITE<script src="/assets/app.js" defer></script></body></html>`;
+  const markup = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">${options.refresh ? `<meta http-equiv="refresh" content="${options.refresh}">` : ''}<title>${escape(event + heading)} · ${escape(appName)}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials"><meta name="theme-color" media="(prefers-color-scheme: light)" content="${THEME_COLOR}"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="${THEME_COLOR_DARK}"><meta name="apple-mobile-web-app-title" content="${escape(shortName(appName))}"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><link rel="stylesheet" href="${APP_CSS_PATH}">${options.inlineShared ? `<style>${APP_CSS.replaceAll('url("fonts/', `url("${basePath}/assets/fonts/`).replaceAll('url("grain.svg")', `url("${basePath}/assets/grain.svg")`)}</style>` : ''}${options.style ? `<style>${options.style}</style>` : ''}</head><body class="p-${view}"><div class="grain"></div><a class="skip" href="#main">Skip to content</a><header class="top"><div class="bar"><a class="brand" href="/">${escape(appName)}</a>${nav(entry.nav, counts, addHref(view))}${signOut}</div></header>${tabs(entry.nav, counts, addHref(view))}<main id="main" tabindex="-1">${head}${failureSummary()}${feedbackBanner()}${body}${body.includes(' data-bulk-list=') ? BULK_SCRIPT : ''}${view === 'reviewItem' || view === 'receipt' ? KEYBOARD_SCRIPT : ''}${KEYS_SCRIPT}</main><footer class="foot"><p class="notice">${escape(FOOTER_NOTICE)}</p><p>${release} · <a href="/help">Help</a></p></footer>${keysSheet()}${findSheet()}SPRITE<script src="/assets/app.js" defer></script></body></html>`;
   return new Response(
     markup.replace('SPRITE', () => sprite(markup)),
     {
@@ -966,6 +972,21 @@ export async function documentRows(env: Env, selected: string): Promise<Receipt[
   const [rows, sales] = await Promise.all([monthRows(env, selected), salesMonthRows(env, selected)]);
   return [...rows, ...sales];
 }
+// The same over several months: a quarter or a year package.
+async function rowsInMonths(env: Env, months: readonly string[], kind: string): Promise<Receipt[]> {
+  const order = kind === 'sales' ? 'issue_date,invoice_number,id' : 'issue_date,id';
+  return (
+    await env.DB.prepare(
+      `SELECT * FROM receipts WHERE kind=? AND substr(issue_date,1,7) IN (SELECT value FROM json_each(?)) AND duplicate_of IS NULL AND discarded_at IS NULL ORDER BY ${order}`,
+    )
+      .bind(kind, JSON.stringify(months))
+      .all<Receipt>()
+  ).results;
+}
+export async function documentRowsFor(env: Env, months: readonly string[]): Promise<Receipt[]> {
+  const [rows, sales] = await Promise.all([rowsInMonths(env, months, 'expense'), rowsInMonths(env, months, 'sales')]);
+  return [...rows, ...sales];
+}
 export function uploadForm(receiptAddress = '', primary = false, kind: 'expense' | 'sales' = 'expense'): string {
   const mail = receiptAddress ? `Or forward to <code>${escape(receiptAddress)}</code>` : '';
   return `<form action="/upload" method="post" enctype="multipart/form-data" class="upload">${kind === 'sales' ? '<input type="hidden" name="kind" value="sales">' : ''}<label>${kind === 'sales' ? 'Invoice' : 'Receipt'} (PDF or photo)<input required name="file" type="file" accept="application/pdf,image/png,image/jpeg,image/webp"></label><div class="btns">${button('upload', { tone: primary ? 'primary' : 'secondary' })}${buttonLink('addMany', '/add')}</div>${mail ? `<p class="small">${mail}</p>` : ''}</form>`;
@@ -1073,29 +1094,45 @@ export function salesRow(r: Receipt, eur: EurValue, origin: string): unknown[] {
     eur.source,
   ];
 }
-export async function exportSalesCsv(env: Env, selected: string, origin: string): Promise<Response> {
-  const rows = await salesMonthRows(env, selected);
+export async function exportSalesCsvFor(
+  env: Env,
+  months: readonly string[],
+  label: string,
+  origin: string,
+): Promise<Response> {
+  const rows = await rowsInMonths(env, months, 'sales');
   const eurs = await eurValues(env, rows);
   const data = rows.map((r, i) => salesRow(r, eurs[i]!, origin));
   return new Response(csvText(SALES_COLUMNS, data), {
     headers: {
       'Content-Type': 'text/csv; charset=utf-8',
-      'Content-Disposition': `attachment; filename="${config(env).exportPrefix}-sales-${selected}.csv"`,
+      'Content-Disposition': `attachment; filename="${config(env).exportPrefix}-sales-${label}.csv"`,
     },
   });
+}
+export async function exportSalesCsv(env: Env, selected: string, origin: string): Promise<Response> {
+  return exportSalesCsvFor(env, [selected], selected, origin);
 }
 // Spreadsheets open UTF-8 CSVs correctly only with a byte order mark.
 export function csvText(fields: readonly string[], data: unknown[][]): string {
   return '﻿' + Papa.unparse({ fields: [...fields], data });
 }
-export async function exportCsv(env: Env, selected: string, origin: string): Promise<Response> {
-  const rows = await monthRows(env, selected);
+export async function exportCsvFor(
+  env: Env,
+  months: readonly string[],
+  label: string,
+  origin: string,
+): Promise<Response> {
+  const rows = await rowsInMonths(env, months, 'expense');
   const eurs = await eurValues(env, rows);
   const data = rows.map((r, i) => exportRow(r, eurs[i]!, origin));
   return new Response(csvText(EXPORT_COLUMNS, data), {
     headers: {
       'Content-Type': 'text/csv; charset=utf-8',
-      'Content-Disposition': `attachment; filename="${config(env).exportPrefix}-${selected}.csv"`,
+      'Content-Disposition': `attachment; filename="${config(env).exportPrefix}-${label}.csv"`,
     },
   });
+}
+export async function exportCsv(env: Env, selected: string, origin: string): Promise<Response> {
+  return exportCsvFor(env, [selected], selected, origin);
 }

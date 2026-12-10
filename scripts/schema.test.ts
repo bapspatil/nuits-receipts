@@ -124,7 +124,7 @@ test('schema/ accepts configured products and rejects invalid product lengths', 
 });
 
 test.skipIf(!existsSync('migrations'))(
-  'populated migrations/0001..0012 preserve every legacy value, link and constraint',
+  'populated migrations/0001..0013 preserve every legacy value, link and constraint',
   () => {
     using db = apply('migrations', '0003_duplicate_integrity.sql');
     seedLegacy(db);
@@ -213,6 +213,23 @@ test.skipIf(!existsSync('migrations'))(
     db.exec("INSERT INTO tags VALUES ('r:r1','warranty')");
     expect(() => db.exec("INSERT INTO tags VALUES ('r:r1','warranty')")).toThrow();
     db.exec('DELETE FROM tags');
+    // 0013: split matches. Existing matches become links, a receipt can be
+    // paid by two payments, and nothing has been asked for yet.
+    db.transaction(() => db.exec(readFileSync('migrations/0013_split_matches.sql', 'utf8')))();
+    expect(db.query('SELECT count(*) n FROM match_links').get()).toEqual({ n: 2 });
+    expect(db.query('SELECT count(*) n FROM match_links WHERE transaction_id=id').get()).toEqual({ n: 0 });
+    expect(db.query("SELECT count(*) n FROM match_links WHERE id='tx-automatic:receipt-original'").get()).toEqual({
+      n: 1,
+    });
+    expect(db.query('SELECT count(*) n FROM period_sends').get()).toEqual({ n: 0 });
+    expect(db.query('SELECT count(*) n FROM bank_transactions WHERE receipt_asked_at IS NOT NULL').get()).toEqual({
+      n: 0,
+    });
+    db.exec("UPDATE bank_transactions SET receipt_id='receipt-original' WHERE id='tx-exempt'");
+    expect(db.query("SELECT count(*) n FROM bank_transactions WHERE receipt_id='receipt-original'").get()).toEqual({
+      n: 2,
+    });
+    db.exec("UPDATE bank_transactions SET receipt_id=NULL WHERE id='tx-exempt'");
     healthy(db);
     using fresh = apply('schema');
     expect(shape(fresh)).toEqual(shape(db));
@@ -221,7 +238,7 @@ test.skipIf(!existsSync('migrations'))(
 );
 
 test.skipIf(!existsSync('migrations'))(
-  'schema/ and empty migrations/0001..0012 have identical tables, columns, indexes, triggers and foreign keys',
+  'schema/ and empty migrations/0001..0013 have identical tables, columns, indexes, triggers and foreign keys',
   () => {
     using fresh = apply('schema');
     using upgraded = apply('migrations');

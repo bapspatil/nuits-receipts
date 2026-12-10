@@ -13,7 +13,16 @@ import { restoreForm } from './discard';
 import { bulkBar, bulkCheck, bulkTools, RECEIPT_ACTIONS, type BulkList } from './bulk';
 import { invoiceName } from './invoices';
 import { FOLDER_PARAM, listParams, listUrl, RECEIPTS_TODO, receiptUrl, type ListState } from './worklist';
-import { DOC_KINDS, normaliseTag, parseQuery, searchSql, type DocKind, type Search } from './search';
+import {
+  DOC_KINDS,
+  filterChips,
+  normaliseTag,
+  parseQuery,
+  searchSql,
+  serializeSearch,
+  type DocKind,
+  type Search,
+} from './search';
 import { viewer } from './viewer';
 import { amount, chipRow, day, emptyState, escape, monthName, shiftMonth, shortDay } from './ui';
 import { row, rowList } from './row';
@@ -148,11 +157,11 @@ export function folderName(f: Folder): string {
 const RECEIPT_HAY =
   "lower(coalesce(vendor,'')||' '||coalesce(client,'')||' '||coalesce(invoice_number,'')||' '||filename||' '||coalesce(reference_number,'')||' '||coalesce(product,'')||' '||coalesce(expense_type,'')||' '||coalesce(line_items_json,''))||' '||coalesce(search_text,'')";
 const SOURCES = {
-  receipts: `SELECT 'r:'||id AS item,'receipt' AS type,id,kind,status,duplicate_of,discarded_at,discard_reason,coalesce(issue_date,substr(received_at,1,10)) AS day,received_at AS at,vendor,client,invoice_number,filename,media_type,total_minor,currency,issue_date,NULL AS sender,NULL AS subject,review_reasons_json,${RECEIPT_HAY} AS hay FROM receipts`,
-  mail: `SELECT 'm:'||id,'mail',id,'mail','held',NULL,NULL,NULL,substr(received_at,1,10),received_at,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,sender,subject,'[]',lower(coalesce(sender,'')||' '||coalesce(subject,'')) FROM inbound_mail WHERE state='held'`,
-  documents: `SELECT 'd:'||id,'document',id,'other','ready',NULL,NULL,NULL,coalesce(doc_date,substr(received_at,1,10)),received_at,title,NULL,NULL,filename,media_type,NULL,NULL,doc_date,NULL,NULL,'[]',lower(title||' '||filename)||' '||coalesce(search_text,'') FROM documents`,
-  statements: `SELECT 's:'||i.id,'statement',i.id,'statement','ready',NULL,NULL,NULL,coalesce((SELECT max(booking_date) FROM bank_transactions t WHERE t.import_id=i.id),substr(i.imported_at,1,10)),i.imported_at,a.label,a.bank_name,NULL,i.original_key,'text/csv',NULL,a.default_currency,NULL,NULL,NULL,'[]',lower(a.label||' '||a.bank_name)||' bank statement' FROM imports i JOIN accounts a ON a.id=i.account_key WHERE i.status='complete'`,
-  packages: `SELECT 'p:'||month||'@'||sent_at,'package',month,'package','sent',NULL,NULL,NULL,date(month||'-01','+1 month','-1 day'),sent_at,NULL,NULL,NULL,NULL,'application/zip',total_minor,'EUR',NULL,NULL,NULL,'[]','month package '||month FROM month_sends`,
+  receipts: `SELECT 'r:'||id AS item,'receipt' AS type,id,kind,status,duplicate_of,discarded_at,discard_reason,coalesce(issue_date,substr(received_at,1,10)) AS day,received_at AS at,vendor,client,invoice_number,filename,media_type,total_minor,currency,issue_date,NULL AS sender,NULL AS subject,review_reasons_json,${RECEIPT_HAY} AS hay,paid_outside_on FROM receipts`,
+  mail: `SELECT 'm:'||id,'mail',id,'mail','held',NULL,NULL,NULL,substr(received_at,1,10),received_at,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,sender,subject,'[]',lower(coalesce(sender,'')||' '||coalesce(subject,'')),NULL FROM inbound_mail WHERE state='held'`,
+  documents: `SELECT 'd:'||id,'document',id,'other','ready',NULL,NULL,NULL,coalesce(doc_date,substr(received_at,1,10)),received_at,title,NULL,NULL,filename,media_type,NULL,NULL,doc_date,NULL,NULL,'[]',lower(title||' '||filename)||' '||coalesce(search_text,''),NULL FROM documents`,
+  statements: `SELECT 's:'||i.id,'statement',i.id,'statement','ready',NULL,NULL,NULL,coalesce((SELECT max(booking_date) FROM bank_transactions t WHERE t.import_id=i.id),substr(i.imported_at,1,10)),i.imported_at,a.label,a.bank_name,NULL,i.original_key,'text/csv',NULL,a.default_currency,NULL,NULL,NULL,'[]',lower(a.label||' '||a.bank_name)||' bank statement',NULL FROM imports i JOIN accounts a ON a.id=i.account_key WHERE i.status='complete'`,
+  packages: `SELECT 'p:'||month||'@'||sent_at,'package',month,'package','sent',NULL,NULL,NULL,date(month||'-01','+1 month','-1 day'),sent_at,NULL,NULL,NULL,NULL,'application/zip',total_minor,'EUR',NULL,NULL,NULL,'[]','month package '||month,NULL FROM month_sends`,
 };
 export const ARCHIVE_SOURCE = `SELECT x.*,(SELECT group_concat(tag,' ') FROM tags g WHERE g.item=x.item) AS tags,(SELECT starred_at FROM marks k WHERE k.item=x.item) AS starred_at FROM (${Object.values(SOURCES).join(' UNION ALL ')}) x`;
 
@@ -180,6 +189,7 @@ export type ArchiveRow = {
   review_reasons_json: string;
   tags: string | null;
   starred_at: string | null;
+  paid_outside_on?: string | null;
 };
 
 const WHERE: Record<Show, string> = {
@@ -254,7 +264,16 @@ export function archiveWhere(q: Omit<ArchiveQuery, 'before' | 'open'>): { where:
     where.push('substr(day,1,7)=?');
     binds.push(q.month);
   }
-  const s = searchSql(q.search, { hay: 'hay', date: 'day', amount: 'total_minor', kind: 'kind', item: 'x.item' });
+  const s = searchSql(q.search, {
+    hay: 'hay',
+    date: 'day',
+    amount: 'total_minor',
+    kind: 'kind',
+    item: 'x.item',
+    id: 'x.id',
+    paid: 'x.paid_outside_on',
+    starred: 'x.starred_at',
+  });
   where.push(...s.where);
   binds.push(...s.binds);
   return { where: where.join(' AND '), binds };
@@ -476,6 +495,9 @@ export function archiveList(
         ? [RECEIPT_ACTIONS.restore]
         : [
             RECEIPT_ACTIONS.discard,
+            RECEIPT_ACTIONS.star,
+            RECEIPT_ACTIONS.tag,
+            RECEIPT_ACTIONS.unstar,
             RECEIPT_ACTIONS.retry,
             RECEIPT_ACTIONS.kind(q.show === 'sales' ? 'sales' : 'expense'),
           ],
@@ -543,11 +565,24 @@ export function archiveList(
 }
 
 // The search field at the top of Home. It keeps the folder; a new search starts on the first page.
+// Under it, the filters the query carries sit as chips that each link to the
+// query without them; with no query, the grammar itself is the hint.
 export function searchForm(q: ArchiveQuery, savable: boolean): string {
   const keep = (name: string, value: string | null) =>
     value ? `<input type="hidden" name="${name}" value="${escape(value)}">` : '';
   const base = { in: folderParam(q.folder), month: q.month, show: q.show };
-  return `<form class="find hfind" method="get" action="/" role="search">${keep('in', base.in)}${keep('month', base.month)}${keep('show', base.show)}<label class="vh" for="q">Search every document</label><input id="q" name="q" type="search" value="${escape(q.q)}" placeholder="Seller, amount or word" maxlength="100" autocomplete="off">${button('search')}${q.q ? buttonLink('clearSearch', homeUrl({ ...base, q: '' }), { tone: 'ghost', label: 'Clear' }) : ''}</form>${
+  const chips = filterChips(q.search)
+    .map(
+      (c) =>
+        `<li><a href="${escape(homeUrl({ ...base, q: serializeSearch(c.rest) }))}" aria-label="Remove filter ${escape(c.label)}">${escape(c.label)} <span aria-hidden="true">×</span></a></li>`,
+    )
+    .join('');
+  const under = q.q
+    ? chips
+      ? `<ul class="qchips" aria-label="Search filters">${chips}</ul>`
+      : ''
+    : `<p class="small qhint">Try <code>kind:receipt</code>, <code>tag:travel</code>, <code>is:unmatched</code> or <code>10.00-50.00</code>.</p>`;
+  return `<form class="find hfind" method="get" action="/" role="search">${keep('in', base.in)}${keep('month', base.month)}${keep('show', base.show)}<label class="vh" for="q">Search every document</label><input id="q" name="q" type="search" value="${escape(q.q)}" placeholder="Seller, amount or word" maxlength="100" autocomplete="off">${button('search')}${q.q ? buttonLink('clearSearch', homeUrl({ ...base, q: '' }), { tone: 'ghost', label: 'Clear' }) : ''}</form>${under}${
     savable
       ? `<details class="savesearch"><summary>${icon('bookmark-plus')}<span>Save search</span></summary><div class="body"><form method="post" action="/searches">${keep('query', homeUrl({ ...base, q: q.q }))}<label>Name<input name="name" required maxlength="60" value="${escape(q.q || folderName(q.folder))}"></label>${button('saveSearch', { tone: 'secondary', label: 'Save' })}</form></div></details>`
       : ''

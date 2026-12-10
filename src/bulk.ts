@@ -152,7 +152,7 @@ export function bulkBar(list: BulkList): string {
 
 export const KIND_LOSS = 'Moving clears the client, VAT details, paid date, your corrections and any match.';
 // The receipt lists' actions; src/batch.ts runs each op.
-export type ReceiptOp = 'approve' | 'discard' | 'restore' | 'retry' | 'kind' | 'paid';
+export type ReceiptOp = 'approve' | 'discard' | 'restore' | 'retry' | 'kind' | 'paid' | 'tag' | 'star' | 'unstar';
 const chip = (name: string, value: string, label: string, on = false) =>
   `<label class="chip"><input type="radio" name="${name}" value="${value}"${on ? ' checked' : ''}>${escape(label)}</label>`;
 export const RECEIPT_ACTIONS = {
@@ -180,6 +180,15 @@ export const RECEIPT_ACTIONS = {
     key: 'paid',
     fields: `<label class="bulkfield">Paid on<input type="date" name="paid_outside_on" value="${escape(today)}"></label><label class="bulkfield">How<input type="text" name="paid_outside_note" maxlength="300" placeholder="Stripe payout 14 Oct"></label>`,
   }),
+  // Marks ride the undo log under their own op (src/marks.ts): a bulk star or
+  // tag is undone item by item, as it was before the bar ran.
+  star: { op: 'star', key: 'star' },
+  unstar: { op: 'unstar', key: 'unstar' },
+  tag: {
+    op: 'tag',
+    key: 'tag',
+    fields: '<label class="bulkfield">Tag<input type="text" name="tag" maxlength="40" placeholder="travel"></label>',
+  },
 } as const satisfies Record<
   ReceiptOp,
   (BulkAction & { op: ReceiptOp }) | ((...a: never[]) => BulkAction & { op: ReceiptOp })

@@ -43,7 +43,10 @@ test('a likely pair is compared in words, with one Match button and no exception
   expect(row).toContain(`<strong id="lk-${a}">Likely: Sample Cloud Lantern Oy, 4 Sep, EUR 125.50</strong>`);
   for (const word of ['Name', 'Date', 'Amount', '1 day apart', 'Same']) expect(row, word).toContain(word);
   expect(row).toContain('<span>Match</span></button>');
-  expect(row).not.toContain('confirm_exception');
+  // The likely pair itself needs no exception; the More fold's already-matched form is another matter.
+  expect(row.match(/<form action="\/matches" method="post" class="likely"[\s\S]*?<\/form>/)?.[0]).not.toContain(
+    'confirm_exception',
+  );
   expect(html).not.toContain('Not exact, still this');
   expect(html).not.toContain('Receipt ID');
   // One receipt cannot go to two payments: Match all lists it once, for the first payment.
@@ -201,7 +204,8 @@ test('an import banner counts the payments matched for you and links to them', a
   expect(rowOf(all, 'Sample Cloud Lantern Oy')).toContain('Matched');
   expect(all).not.toContain('Matched automatically');
   const todo = await (await request('/payments?month=2026-09')).text();
-  expect(todo).not.toContain('Sample Cloud Lantern Oy');
+  // Not a row in the list (its name in the split picker's datalist is fine).
+  expect(todo.match(/<ul class="list">[\s\S]*?<\/ul>/)?.[0]).not.toContain('Sample Cloud Lantern Oy');
   expect(todo).toContain('Unrelated Shop');
 });
 
@@ -220,5 +224,136 @@ test('one registry holds the words for a state', () => {
     'Duplicate',
     'Paid',
     'Unpaid',
+  ]);
+});
+
+// ---------- Split and combined matches ----------
+
+const sid = (n: number) => n.toString(16).padStart(64, '0');
+async function seedReceipt(n: number, vendor: string, totalMinor: number) {
+  await env.DB.prepare(
+    `INSERT INTO receipts (id,original_key,filename,media_type,source,received_at,status,vendor,issue_date,currency,total_minor,net_minor,vat_minor,review_reasons_json)
+     VALUES (?,?,?,'application/pdf','upload','2026-09-04T10:00:00Z','ready',?,'2026-09-04','EUR',?,?,0,'[]')`,
+  )
+    .bind(sid(n), `receipts/${sid(n)}`, `s${n}.pdf`, vendor, totalMinor, totalMinor)
+    .run();
+  return sid(n);
+}
+async function importCsv(rows: string) {
+  const csv = `Transaction ID;Date;Amount;Currency;Payee\n${rows}`;
+  await importBankCsv(env, {
+    bytes: new TextEncoder().encode(csv),
+    parsed: parsePreset(csv, 'race', 'EUR'),
+    collision: '',
+  });
+  return (
+    await env.DB.prepare('SELECT id,amount_minor FROM bank_transactions ORDER BY amount_minor,id').all<{
+      id: string;
+      amount_minor: number;
+    }>()
+  ).results;
+}
+const linkRows = async (sql: string, ...binds: unknown[]) =>
+  (
+    await env.DB.prepare(sql)
+      .bind(...binds)
+      .all()
+  ).results;
+const matchPost = (fields: Record<string, string>) =>
+  request('/matches', { method: 'POST', body: new URLSearchParams(fields) });
+
+test('a receipt paid in parts takes a second payment, and its Undo takes only that one off', async () => {
+  const receiptId = await seedReceipt(1, 'Instalment Vendor', 12550);
+  const txs = await importCsv('a;2026-09-05;-75,00;EUR;Instalment Vendor\nb;2026-09-06;-50,50;EUR;Instalment Vendor\n');
+  const [a, b] = txs.map((t) => t.id);
+  const first = await matchPost({
+    transaction_id: a!,
+    receipt_id: receiptId,
+    action: 'link',
+    confirm_exception: 'yes',
+  });
+  expect(first.status).toBe(303);
+  const second = await matchPost({
+    transaction_id: b!,
+    receipt_id: receiptId,
+    action: 'link',
+    confirm_exception: 'yes',
+  });
+  expect(second.status).toBe(303);
+  expect(
+    await linkRows(
+      'SELECT transaction_id,amount_minor FROM match_links WHERE receipt_id=? ORDER BY transaction_id',
+      receiptId,
+    ),
+  ).toHaveLength(2);
+  expect(
+    await env.DB.prepare('SELECT count(*) n FROM bank_transactions WHERE receipt_id=?').bind(receiptId).first('n'),
+  ).toBe(2);
+  const page = await (await request(second.headers.get('Location')!)).text();
+  const undone = await request('/undo', { method: 'POST', body: htmlForm(page, '/undo') });
+  expect(undone.status).toBe(303);
+  expect(await linkRows('SELECT transaction_id FROM match_links WHERE receipt_id=?', receiptId)).toHaveLength(1);
+  expect(await env.DB.prepare('SELECT receipt_id FROM bank_transactions WHERE id=?').bind(a!).first('receipt_id')).toBe(
+    receiptId,
+  );
+  expect(
+    await env.DB.prepare('SELECT receipt_id FROM bank_transactions WHERE id=?').bind(b!).first('receipt_id'),
+  ).toBeNull();
+});
+
+test('one payment split across two receipts names both, refuses more than is left, and undoes cleanly', async () => {
+  const rA = await seedReceipt(1, 'Split Vendor A', 7500);
+  const rB = await seedReceipt(2, 'Split Vendor B', 5050);
+  const rC = await seedReceipt(3, 'Split Vendor C', 1000);
+  const txs = await importCsv('a;2026-09-05;-125,50;EUR;Split Vendor A\n');
+  const tx = txs[0]!.id;
+  expect(
+    (await matchPost({ transaction_id: tx, receipt_id: rA, action: 'link', confirm_exception: 'yes' })).status,
+  ).toBe(303);
+  const split = await matchPost({ transaction_id: tx, receipt_id: rB, action: 'link', share: '50,50' });
+  expect(split.status).toBe(303);
+  expect(
+    await linkRows('SELECT receipt_id,amount_minor FROM match_links WHERE transaction_id=? ORDER BY receipt_id', tx),
+  ).toEqual([
+    { receipt_id: rA, amount_minor: -12550 },
+    { receipt_id: rB, amount_minor: -5050 },
+  ]);
+  const bankPage = await (await request('/payments?month=2026-09&view=all')).text();
+  expect(bankPage).toContain('Also:');
+  expect(bankPage).toContain('Split Vendor B');
+  // More than the payment has left is refused, with the field named.
+  expect((await matchPost({ transaction_id: tx, receipt_id: rC, action: 'link', share: '100.00' })).status).toBe(422);
+  // No share, no second receipt.
+  expect((await matchPost({ transaction_id: tx, receipt_id: rC, action: 'link' })).status).toBe(422);
+  // The same receipt twice on one payment is refused.
+  expect((await matchPost({ transaction_id: tx, receipt_id: rB, action: 'link', share: '1.00' })).status).toBe(409);
+  // Unmatching takes every link off; its Undo puts them all back.
+  const unlinked = await matchPost({ transaction_id: tx, action: 'unlink' });
+  expect(unlinked.status).toBe(303);
+  expect(await linkRows('SELECT id FROM match_links WHERE transaction_id=?', tx)).toEqual([]);
+  const page = await (await request(unlinked.headers.get('Location')!)).text();
+  await request('/undo', { method: 'POST', body: htmlForm(page, '/undo') });
+  expect(
+    await linkRows('SELECT receipt_id FROM match_links WHERE transaction_id=? ORDER BY receipt_id', tx),
+  ).toHaveLength(2);
+  expect(await env.DB.prepare('SELECT receipt_id FROM bank_transactions WHERE id=?').bind(tx).first('receipt_id')).toBe(
+    rA,
+  );
+});
+
+test('money in can refund a receipt, only when the pair is confirmed', async () => {
+  const receiptId = await seedReceipt(1, 'Refund Vendor', 7500);
+  const txs = await importCsv('a;2026-09-05;75,00;EUR;Refund Vendor\n');
+  const tx = txs[0]!.id;
+  expect((await matchPost({ transaction_id: tx, receipt_id: receiptId, action: 'link' })).status).toBe(422);
+  const refund = await matchPost({
+    transaction_id: tx,
+    receipt_id: receiptId,
+    action: 'link',
+    confirm_exception: 'yes',
+  });
+  expect(refund.status).toBe(303);
+  expect(await linkRows('SELECT receipt_id,amount_minor FROM match_links WHERE transaction_id=?', tx)).toEqual([
+    { receipt_id: receiptId, amount_minor: 7500 },
   ]);
 });

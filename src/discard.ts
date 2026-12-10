@@ -34,7 +34,7 @@ export async function discardReceipts(
 ): Promise<{ at: UndoAt; n: number }> {
   const rows = (
     await env.DB.prepare(
-      `SELECT r.id,r.revision,r.discarded_at,EXISTS(SELECT 1 FROM bank_transactions t WHERE t.receipt_id=r.id) AS matched FROM receipts r WHERE r.id IN (SELECT value FROM json_each(?))`,
+      `SELECT r.id,r.revision,r.discarded_at,(EXISTS(SELECT 1 FROM bank_transactions t WHERE t.receipt_id=r.id) OR EXISTS(SELECT 1 FROM match_links l WHERE l.receipt_id=r.id)) AS matched FROM receipts r WHERE r.id IN (SELECT value FROM json_each(?))`,
     )
       .bind(JSON.stringify(ids))
       .all<{ id: string; revision: number; discarded_at: string | null; matched: number }>()
@@ -56,11 +56,14 @@ export async function discardReceipts(
   );
   const unmatches = todo
     .filter((r) => r.matched)
-    .map((r) =>
+    .flatMap((r) => [
       env.DB.prepare(
         'UPDATE bank_transactions SET receipt_id=NULL,match_method=NULL,matched_at=NULL WHERE receipt_id=?1 AND EXISTS(SELECT 1 FROM receipts WHERE id=?1 AND discarded_at=?2)',
       ).bind(r.id, at),
-    );
+      env.DB.prepare(
+        'DELETE FROM match_links WHERE receipt_id=?1 AND EXISTS(SELECT 1 FROM receipts WHERE id=?1 AND discarded_at=?2)',
+      ).bind(r.id, at),
+    ]);
   if (!discards.length) return { at, n: 0 };
   const results = await withUndo(env, { at, op: 'discard', ids: todo.map((r) => r.id) }, [...discards, ...unmatches]);
   if (unmatches.length) await reconcile(env);

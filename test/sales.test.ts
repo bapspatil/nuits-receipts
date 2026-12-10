@@ -259,7 +259,7 @@ test('uploads take several files and a kind; the Add page loads its script under
   expect((await request('/upload', { method: 'POST', body: tooMany })).status).toBe(422);
 });
 
-test('money in is matched to a sales invoice by amount and reference, never to a receipt', async () => {
+test('money in is matched to a sales invoice by amount and reference, and to a receipt only as a confirmed refund', async () => {
   const r = await sales(REVERSE);
   const other = await sales(DOMESTIC, 'lasku.txt');
   const paid = await credit('c1', '2026-09-20', 150000, 'SAMPLE CLIENT GMBH', 'RF18539007547034');
@@ -289,13 +289,12 @@ test('money in is matched to a sales invoice by amount and reference, never to a
   );
   const page = await (await request(`/receipts/${other.id}`)).text();
   expect(page).toContain('<h2 id="pay-h">Payment?</h2>');
-  // Linking money in to an expense receipt is refused.
+  // Linking money in to an expense receipt is refused unless confirmed as a refund.
   const receipt = await env.DB.prepare("SELECT id FROM receipts WHERE kind='expense'").first<string>('id');
   const wrong = new FormData();
   wrong.set('transaction_id', loose);
   wrong.set('receipt_id', receipt!);
   wrong.set('action', 'link');
-  wrong.set('confirm_exception', 'yes');
   expect((await request('/matches', { method: 'POST', body: wrong })).status).toBe(422);
   const body = htmlForm(page, '/matches');
   body.set('action', 'link');

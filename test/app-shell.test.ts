@@ -289,7 +289,9 @@ test('phones get a bottom tab bar with icons, labels and counts', async () => {
   expect(phone).toContain('env(safe-area-inset-bottom)');
   expect(phone).toContain('body{padding-bottom:var(--tabbar-height)}');
   expect(phone).toContain('html{scroll-padding-bottom:');
-  expect(phone).toContain('textarea:focus) :is(nav.tabs,.sbar){display:none}');
+  // Typing hides the tab bar, never the bar that holds Approve: it lifts above the keyboard instead.
+  expect(phone).toContain('textarea:focus) nav.tabs{display:none}');
+  expect(phone).not.toContain(':is(nav.tabs,.sbar){display:none}');
   expect(phone).not.toContain(':hover');
   expect(await stylesheet(html)).toContain('nav.tabs{display:none}');
 });
@@ -1048,6 +1050,8 @@ test('Approve stays above the phone keyboard: the receipt page sizes with it and
   expect(html).toContain('<script src="/assets/keyboard.js" defer></script>');
   // The bar sits above the keyboard height the script writes, on the pages that have a bar of fields.
   expect(await stylesheet(html)).toContain('body.p-reviewItem .sbar{bottom:calc(var(--kb,0px)');
+  // And no rule hides it while a field has focus.
+  expect(await stylesheet(html)).not.toContain('.sbar){display:none}');
   const script = await request('/assets/keyboard.js');
   expect(script.headers.get('Content-Type')).toContain('text/javascript');
   expect(await script.text()).toContain("setProperty('--kb'");

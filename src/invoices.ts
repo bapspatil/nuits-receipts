@@ -28,13 +28,14 @@ import {
   errorLine,
   ariaFor,
 } from './ui';
-import { button, buttonLink, statusMark } from './actions';
+import { ACTIONS, button, buttonLink, statusMark } from './actions';
+import { icon } from './icons';
 import { row, rowList } from './row';
 
 export type SalesRow = Receipt & { paid_bank_on: string | null };
 export type SalesStatus = 'reading' | 'review' | 'paid' | 'overdue' | 'unpaid';
 const PAID_BANK =
-  "(SELECT t.booking_date FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE t.receipt_id=r.id AND i.status='complete' LIMIT 1) AS paid_bank_on";
+  "(SELECT t.booking_date FROM bank_transactions t JOIN imports i ON i.id=t.import_id WHERE (t.receipt_id=r.id OR EXISTS(SELECT 1 FROM match_links l WHERE l.transaction_id=t.id AND l.receipt_id=r.id)) AND i.status='complete' LIMIT 1) AS paid_bank_on";
 
 export function iso(date = new Date()): string {
   return date.toISOString().slice(0, 10);
@@ -259,9 +260,9 @@ export async function paymentBox(env: Env, r: SalesRow, fields: string): Promise
     `<section aria-labelledby="pay-h" class="matchs"><h2 id="pay-h">${title}</h2>${body}</section>`;
   if (r.paid_bank_on) {
     const t = await env.DB.prepare(
-      "SELECT t.*,a.label AS account_name,a.bank_name FROM bank_transactions t JOIN imports i ON i.id=t.import_id JOIN accounts a ON a.id=t.account_key WHERE t.receipt_id=? AND i.status='complete' LIMIT 1",
+      "SELECT t.*,a.label AS account_name,a.bank_name FROM bank_transactions t JOIN imports i ON i.id=t.import_id JOIN accounts a ON a.id=t.account_key WHERE (t.receipt_id=? OR EXISTS(SELECT 1 FROM match_links l WHERE l.transaction_id=t.id AND l.receipt_id=?)) AND i.status='complete' ORDER BY (t.receipt_id IS NULL),t.booking_date LIMIT 1",
     )
-      .bind(r.id)
+      .bind(r.id, r.id)
       .first<Credit>();
     if (t)
       return box(
@@ -318,7 +319,7 @@ export function addForm(env: Env, kind: AddKind): string {
     settings.receiptAddress ? `receipts to <code>${escape(settings.receiptAddress)}</code>` : '',
     settings.invoicesAddress ? `invoices you sent to <code>${escape(settings.invoicesAddress)}</code>` : '',
   ].filter(Boolean);
-  return `<p class="banner" role="status" id="add-status"></p><form action="/upload" method="post" enctype="multipart/form-data" class="add"><fieldset><legend>What are these?</legend><div class="kinds">${option('expense', 'Receipts and bills', 'Things the business paid for')}${option('sales', 'Invoices you sent', 'Money clients owe or paid you')}${option('other', 'Other documents', 'Contracts, tax returns, letters. Kept and searchable, never matched or sent')}</div></fieldset><div class="drop"><p style="margin:0"><strong>Drop files here</strong> or choose them</p><label><span class="vh">Files</span><input required name="file" type="file" multiple accept="application/pdf,image/png,image/jpeg,image/webp" id="f-file"${ariaFor(ADD_SCOPE, 'file')}></label>${errorLine(ADD_SCOPE)}<p class="small" style="margin:0">PDFs up to 10 MB, photos up to 4 MB, ${MAX_UPLOAD_FILES} at a time.</p></div><ul class="queue" aria-live="polite"></ul><p>${button('upload', { tone: 'primary', attrs: ' type="submit"' })}</p></form>${
+  return `<p class="banner" role="status" id="add-status"></p><form action="/upload" method="post" enctype="multipart/form-data" class="add"><fieldset><legend>What are these?</legend><div class="kinds">${option('expense', 'Receipts and bills', 'Things the business paid for')}${option('sales', 'Invoices you sent', 'Money clients owe or paid you')}${option('other', 'Other documents', 'Contracts, tax returns, letters. Kept and searchable, never matched or sent')}</div></fieldset><div class="drop"><p style="margin:0"><strong>Drop files here</strong>, choose them, or paste one</p><label><span class="vh">Files</span><input required name="file" type="file" multiple accept="application/pdf,image/png,image/jpeg,image/webp" id="f-file"${ariaFor(ADD_SCOPE, 'file')}></label><label class="btn secondary cambtn">${icon(ACTIONS.photo.icon)}<span>${ACTIONS.photo.label}</span><input name="file" type="file" accept="image/*" capture="environment" aria-label="Take a photo" id="f-camera"></label>${errorLine(ADD_SCOPE)}<p class="small" style="margin:0">PDFs up to 10 MB, photos up to 4 MB, ${MAX_UPLOAD_FILES} at a time.</p><label class="combine"><input type="checkbox" name="combine" value="1" id="f-combine"> Combine photos into one receipt</label></div><ul class="queue" aria-live="polite"></ul><p>${button('upload', { tone: 'primary', attrs: ' type="submit"' })}</p></form>${
     mail.length ? `<p class="small">Or forward ${mail.join(', and ')} from an allowed address.</p>` : ''
   }<script src="/assets/add.js" defer></script>`;
 }
@@ -358,6 +359,104 @@ export const ADD_JS = `(() => {
     queue.textContent = '';
     for (const f of input.files) queue.append(item(f.name, 'Ready to add'));
   };
+  // Files from the camera or a paste join the chosen ones, so everything on
+  // the list is what Upload sends, whichever way it arrived.
+  const addFiles = (incoming) => {
+    const files = Array.from(incoming || []).filter((f) => f && f.size > 0);
+    if (!files.length || !window.DataTransfer) return 0;
+    const data = new DataTransfer();
+    for (const f of input.files) data.items.add(f);
+    files.forEach((f) => data.items.add(f));
+    input.files = data.files;
+    list();
+    return files.length;
+  };
+  const camera = form.querySelector('#f-camera');
+  if (camera)
+    camera.addEventListener('change', () => {
+      if (camera.files.length && addFiles(camera.files)) {
+        camera.value = '';
+        status.textContent = 'Photo ready. Choose what they are, then press Upload.';
+      }
+    });
+  document.addEventListener('paste', (ev) => {
+    const pasted = ev.clipboardData && ev.clipboardData.files;
+    if (pasted && pasted.length && addFiles(pasted)) {
+      ev.preventDefault();
+      status.textContent = pasted.length + (pasted.length === 1 ? ' pasted file' : ' pasted files') + ' ready. Choose what they are, then press Upload.';
+    }
+  });
+  // Several photos of one receipt become one PDF, a page each, the JPEGs
+  // streamed in as DCT images. No library: the file is small and fixed.
+  const combinePdf = async (files) => {
+    const enc = new TextEncoder();
+    const pages = [];
+    for (const file of files) {
+      const url = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const i = new Image();
+          i.onload = () => resolve(i);
+          i.onerror = reject;
+          i.src = url;
+        });
+        const scale = Math.min(1, 1240 / img.naturalWidth);
+        const w = Math.max(1, Math.round(img.naturalWidth * scale));
+        const h = Math.max(1, Math.round(img.naturalHeight * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+        if (!blob) throw new Error('encode');
+        pages.push({ w, h, bytes: new Uint8Array(await blob.arrayBuffer()) });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    const chunks = [];
+    const offsets = [];
+    let size = 0;
+    const push = (part) => {
+      const b = typeof part === 'string' ? enc.encode(part) : part;
+      chunks.push(b);
+      size += b.length;
+    };
+    const obj = (n, body) => {
+      offsets[n] = size;
+      push(n + ' 0 obj\\n');
+      if (typeof body === 'string') push(body);
+      else body.forEach(push);
+      push('\\nendobj\\n');
+    };
+    const pageObj = (i) => 3 + i * 3;
+    const contentObj = (i) => 4 + i * 3;
+    const imageObj = (i) => 5 + i * 3;
+    push('%PDF-1.4\\n');
+    obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+    obj(2, '<< /Type /Pages /Kids [' + pages.map((_, i) => pageObj(i) + ' 0 R').join(' ') + '] /Count ' + pages.length + ' >>');
+    pages.forEach((page, i) => {
+      const ptH = 792;
+      const ptW = Math.max(1, Math.round((page.w / page.h) * ptH));
+      const content = 'q ' + ptW + ' 0 0 ' + ptH + ' 0 0 cm /Im' + i + ' Do Q';
+      obj(pageObj(i), '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + ptW + ' ' + ptH + '] /Contents ' + contentObj(i) + ' 0 R /Resources << /XObject << /Im' + i + ' ' + imageObj(i) + ' 0 R >> >> >>');
+      obj(contentObj(i), '<< /Length ' + content.length + ' >>\\nstream\\n' + content + '\\nendstream');
+      obj(imageObj(i), ['<< /Type /XObject /Subtype /Image /Width ' + page.w + ' /Height ' + page.h + ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ' + page.bytes.length + ' >>\\nstream\\n', page.bytes, '\\nendstream']);
+    });
+    const xref = size;
+    const count = 3 + pages.length * 3;
+    let tail = 'xref\\n0 ' + count + '\\n0000000000 65535 f \\n';
+    for (let n = 1; n < count; n++) tail += String(offsets[n]).padStart(10, '0') + ' 00000 n \\n';
+    tail += 'trailer\\n<< /Size ' + count + ' /Root 1 0 R >>\\nstartxref\\n' + xref + '\\n%%EOF';
+    push(tail);
+    const out = new Uint8Array(size);
+    let at = 0;
+    for (const c of chunks) {
+      out.set(c, at);
+      at += c.length;
+    }
+    return out;
+  };
   ['dragenter', 'dragover'].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.add('over'); }));
   ['dragleave', 'drop'].forEach((e) => drop.addEventListener(e, (ev) => { ev.preventDefault(); drop.classList.remove('over'); }));
   drop.addEventListener('drop', (ev) => {
@@ -391,6 +490,38 @@ export const ADD_JS = `(() => {
     if (files.length > ${MAX_UPLOAD_FILES}) { status.textContent = 'Up to ${MAX_UPLOAD_FILES} files at a time.'; return; }
     const checked = form.querySelector('input[name=kind]:checked');
     const kind = checked ? checked.value : 'expense';
+    const combineBox = form.querySelector('#f-combine');
+    if (combineBox && combineBox.checked && files.length > 1) {
+      if (!files.every((f) => f.type.startsWith('image/'))) {
+        status.textContent = 'Combine works with photos. Untick it, or remove the PDFs.';
+        return;
+      }
+      button.disabled = true;
+      status.textContent = '';
+      queue.textContent = '';
+      const li = item('Combined receipt (' + files.length + ' photos)', 'Combining\u2026');
+      queue.append(li);
+      try {
+        const body = new FormData();
+        body.append('kind', kind);
+        body.append('file', new File([await combinePdf(files)], 'receipt-photos.pdf', { type: 'application/pdf' }));
+        const res = await fetch(form.getAttribute('action'), { method: 'POST', body, headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+        const data = await res.json().catch(() => ({}));
+        const one = data.files && data.files[0];
+        if (res.ok && one && one.id) {
+          const a = document.createElement('a');
+          a.href = base + one.href;
+          a.textContent = 'Open';
+          set(li, 'Added \u00b7 ', false, a);
+          status.textContent = '1 combined receipt added from ' + files.length + ' photos. It is being read now.';
+        } else set(li, (one && one.error) || data.error || "Couldn't add it", true);
+      } catch {
+        set(li, 'Could not combine the photos. Try again.', true);
+      }
+      button.disabled = false;
+      input.value = '';
+      return;
+    }
     button.disabled = true;
     status.textContent = '';
     queue.textContent = '';

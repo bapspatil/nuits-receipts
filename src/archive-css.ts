@@ -17,6 +17,10 @@ export const ARCHIVE_CSS = `
 .hband{margin:var(--space-5) 0 var(--space-4)}
 .hfind{margin:0}
 .hfind input{min-height:52px;font-size:var(--text-lg);border-radius:var(--radius-lg)}
+.qhint{margin:var(--space-2) 0 0}
+.qchips{list-style:none;margin:var(--space-2) 0 0;padding:0;display:flex;flex-wrap:wrap;gap:var(--space-2)}
+.qchips a{display:inline-flex;align-items:center;gap:var(--space-2);min-height:44px;padding:0 var(--space-3);border:1px solid var(--border-strong);border-radius:var(--radius-pill);background:var(--surface-field);font-weight:600;font-size:var(--text-sm);color:var(--text);text-decoration:none}
+.qchips a:hover,.qchips a:focus-visible{border-color:var(--text)}
 .savesearch{margin-top:var(--space-2)}
 .savesearch>summary{display:inline-flex;align-items:center;gap:var(--space-2);min-height:44px;color:var(--accent);font-weight:600;cursor:pointer}
 .savesearch form{display:flex;flex-wrap:wrap;gap:var(--space-2);align-items:end}
